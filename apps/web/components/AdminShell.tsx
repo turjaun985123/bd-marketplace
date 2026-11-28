@@ -105,6 +105,8 @@ export default function AdminShell({
         {" · "}
         <Link href="/admin/coupons">কুপন</Link>
         {" · "}
+        <Link href="/admin/gift-cards">গিফট কার্ড</Link>
+        {" · "}
         <Link href="/admin/banners">ব্যানার</Link>
         {" · "}
         <Link href="/admin/collections">কালেকশন</Link>

@@ -1568,6 +1568,7 @@ miss one that committed:
 | `coupon.create` / `coupon.deactivate` / `coupon.reactivate` / `coupon.update_terms` | coupon id | the admin coupon mutations (since the admin coupons remake; deactivation details carry the required reason, terms edits the full before/after) |
 | `return.refund_done` | return request id | marking an off-platform refund done (detail: `{from, to, refund_reference, refund_poisha}` since the admin returns remake) |
 | `user.set_admin` / `user.unset_admin` | user id | the admin-flag toggle (detail: `{is_admin}` — the new value only, never the target's phone; transactional since the admin users remake, HI-81) |
+| `gift_card.disable` / `gift_card.enable` / `gift_card.adjust` | gift card id | the admin gift-card mutations (since Wave 60; details completed by the admin gift cards remake: disable carries the required `{store_id, reason}`, enable preserves the outgoing `{previous_reason}`, adjust carries `{delta_poisha, balance_before_poisha, balance_after_poisha, note}`; the card's code and hash are never detail values) |
 
 The read side identifies the acting admin by MASKED
 phone only. What is never logged: any secret value
@@ -1583,7 +1584,7 @@ are set by the API and (subset) by the Next.js config;
 anything deployed in front of them (a reverse proxy
 that strips or overrides headers) can silently undo
 them — verify with `curl -I` after deploying. The
-audit log covers the eight admin action families above;
+audit log covers the nine admin action families above;
 seller-side and buyer-side actions are not in it (their
 own histories — stock adjustments, payment events —
 already exist from earlier waves).
@@ -8233,3 +8234,93 @@ the external service at the other end of it, configured by
   development machine, so `Dockerfile.api`, `Dockerfile.worker`
   and `apps/web/Dockerfile` are verified by the CI `docker` job
   (build only, no registry push), never locally.
+
+**Admin gift cards remake (2026-11-28, the eleventh
+surface of the admin remake program; 18 analysis
+agents):** Wave 60 shipped gift cards with an admin side
+from day one — search, disable/enable, balance adjust,
+all audited — so this remake is narrower than most: the
+list/search rebuilt to the list canon, the mutations
+brought to the mutation canon, and one genuine security
+defect removed.
+
+- **The search oracle (the headline).** Wave 60 matched
+  `code_prefix` — the first 12 characters of the bearer
+  code — by unescaped substring. That made a stored
+  fragment of the credential a fuzzy-search column:
+  positional probes (`bdgc__A`, `bdgc___A`, …) recover
+  the prefix in a few hundred unthrottled, unaudited
+  queries. The honest bound: prefix + last4 are DISPLAYED
+  to admins by design, so against a trusted admin the
+  substring leaked nothing — but a credential fragment
+  must never be an oracle (a future narrower role, a
+  leaked session, or a support tool with list access
+  inherits it), so the substring match is GONE. Search
+  is now: store slug (LIKE-escaped substring), last4
+  (exact), or a FULL code — normalised and hash-compared
+  through the exact public balance-check pipeline, so
+  support pasting the code a holder reads out finds
+  precisely that card and a partial code finds nothing.
+- **Liability reconciliation.** The list carries the
+  whole-platform summary = the shared `gift_card_stats`
+  split (active-only outstanding + frozen_disabled +
+  expired_unredeemed + redeemed/restored/adjusted flows),
+  filter-independent, pinned in tests as IDENTICAL to
+  the admin metrics endpoint's `gift_cards` object on
+  the same fixture — the identity the overview remake
+  established (outstanding + frozen + expired = initial
+  − redeemed + restored + adjusted) now holds on this
+  surface by construction, not by parallel code. No
+  schema change: no new migration.
+- **Mutations to canon.** Disable now REQUIRES a reason
+  (the coupon vocabulary: required, trimmed, ≤500 chars)
+  and a no-op disable/enable is a 409 that writes
+  nothing — Wave 60 returned 200, rewrote `disabled_at`
+  (the original freeze moment was lost) and stacked a
+  duplicate audit row. Audit details are complete:
+  disable `{store_id, reason}`, enable `{store_id,
+  previous_reason}` (the outgoing reason preserved, the
+  product-restore rule), adjust gains the note it always
+  wrote to the ledger. The adjust note is capped at 500
+  characters (it was unbounded). Adjust bounds are
+  UNCHANGED by design: below-zero and zero-delta are
+  refused, but there is deliberately NO cap at the
+  issued amount — a goodwill top-up above the issue
+  value is a pinned, legitimate use (wave60g/wave60n),
+  and capping it would break the support-recovery flow
+  the endpoint exists for.
+- **The owner hears about it.** Wave 60 notified NOBODY
+  when an admin froze or rewrote a store's card — the
+  seller learned from a holder's complaint. All three
+  mutations now enqueue a notice to the store owner
+  inside the mutation's own transaction (the coupons
+  precedent): `gift_card_disabled` (with the reason),
+  `gift_card_enabled`, `gift_card_adjusted` (with the
+  note and the signed delta). Only the card's last4 ever
+  rides along — never the code, never its hash.
+- **Detail + privacy.** The admin detail gained the
+  card's issuer (id + masked phone — stored since Wave
+  60, exposed nowhere), its audit history, and an honest
+  ledger count beside the 50-row ledger window. The
+  admin LIST row is a purpose-built shape WITHOUT the
+  issuer's note and recipient label (issuance context,
+  kept on the detail); the seller surface is untouched,
+  and its disable/enable stays deliberately idempotent —
+  a seller's own freeze is state, not an event. A card
+  has no holder field and none was invented: it is a
+  bearer instrument. Redemption rows link to their order
+  (the orders surface owns delivery PII under its own
+  posture); nothing here embeds it.
+- **Honest limits.** Expiry visibility is the
+  `expiring_soon` sort + the expired/stranded summary
+  figures; there is no admin "expiring this week" count —
+  the worker's seller reminder sweep already owns that
+  population (its stamp measures un-sent reminders, a
+  different number, and conflating the two would
+  misreport both). No fraud-signal scoring was built:
+  the honestly derivable signals (adjust-heavy cards,
+  disable-after-redeem) have no stored population to
+  rank against yet, and an invented score would be
+  worse than none. The gift-card PURCHASE flow still
+  does not exist — issuance remains promotional/manual
+  and redemption seller-funded, as Wave 60 settled.

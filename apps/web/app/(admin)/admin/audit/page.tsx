@@ -27,6 +27,9 @@ const ACTION_OPTIONS = [
   "coupon.deactivate",
   "coupon.reactivate",
   "coupon.update_terms",
+  "gift_card.disable",
+  "gift_card.enable",
+  "gift_card.adjust",
   "user.set_admin",
   "user.unset_admin",
 ];

@@ -77,6 +77,17 @@
 //!   notice carries the admin's required reason, a
 //!   reactivated notice carries none. Store coupons only:
 //!   a platform coupon has no seller to notify.
+//! - `gift_card_disabled` / `gift_card_enabled` /
+//!   `gift_card_adjusted` (admin gift cards remake) —
+//!   `gift_cards::admin_set_card_disabled` and
+//!   `gift_cards::admin_adjust_gift_card_handler`, to the
+//!   store owner, inside the mutation's own transaction.
+//!   All three kinds share the one funnel
+//!   ([`enqueue_gift_card_status_notice`]); a disabled
+//!   notice carries the admin's required reason, an
+//!   adjusted notice carries the note and the signed
+//!   delta, an enabled notice carries neither. Only the
+//!   card's last4 ever rides along — never the code.
 //! - `return_update` — `returns::decide_return_request`
 //!   (approved / rejected) and `returns::mark_return_received`
 //!   (received), to the buyer.
@@ -750,5 +761,63 @@ pub async fn enqueue_coupon_status_notice(
     notify::enqueue(&mut *conn, owner_user_id, &phone, kind, &payload)
         .await
         .map_err(|e| ApiError::internal("enqueue coupon-status notification", e))?;
+    Ok(())
+}
+
+/// Queue one gift-card notice for a store's owner (admin
+/// gift cards remake): the recipient is the seller at
+/// their ACCOUNT phone, exactly like the coupon funnel —
+/// an admin freezing or rewriting the balance of a store's
+/// card is an account-level event for that store. One
+/// funnel for the three admin kinds (`gift_card_disabled`,
+/// `gift_card_enabled`, `gift_card_adjusted`), called from
+/// the admin mutations in `gift_cards` inside the
+/// mutation's own transaction, so the notice commits or
+/// rolls back with the change it announces. Before this
+/// remake NO gift-card admin action notified anyone: the
+/// owner discovered a freeze from a holder's complaint.
+///
+/// The store name and card last4 are caller-supplied
+/// PARAMETERS, never re-read from the database: the caller
+/// has just locked and written the card inside the same
+/// transaction. Only the last4 ever rides along — never
+/// the code, never its hash: a notification is not a place
+/// for a bearer credential. The note (the admin's disable
+/// reason or adjust note) rides only when the caller
+/// passes one — enabling takes no note, and its payload
+/// stays note-free (the coupon funnel's rule). The adjust
+/// kind additionally carries the signed delta as
+/// `amount_poisha`.
+pub async fn enqueue_gift_card_status_notice(
+    conn: &mut PgConnection,
+    store_id: Uuid,
+    store_name: &str,
+    card_last4: &str,
+    kind: &str,
+    note: Option<&str>,
+    delta_poisha: Option<i64>,
+) -> Result<(), ApiError> {
+    let (owner_user_id, phone): (Uuid, String) = sqlx::query_as(
+        "SELECT s.owner_user_id, u.phone FROM stores s \
+         JOIN users u ON u.id = s.owner_user_id WHERE s.id = $1",
+    )
+    .bind(store_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| ApiError::internal("load gift-card notice recipient", e))?;
+    let mut payload = json!({
+        "store_id": store_id.to_string(),
+        "store_name": store_name,
+        "card_last4": card_last4,
+    });
+    if let Some(note) = note {
+        payload["note"] = serde_json::Value::String(note.to_string());
+    }
+    if let Some(delta) = delta_poisha {
+        payload["amount_poisha"] = serde_json::Value::Number(delta.into());
+    }
+    notify::enqueue(&mut *conn, owner_user_id, &phone, kind, &payload)
+        .await
+        .map_err(|e| ApiError::internal("enqueue gift-card notification", e))?;
     Ok(())
 }

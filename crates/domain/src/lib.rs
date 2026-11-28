@@ -3750,6 +3750,40 @@ pub fn validate_coupon_list_sort(sort: Option<&str>) -> Result<CouponSort, &'sta
     }
 }
 
+/// The admin gift-card queue's sort orders (admin gift
+/// cards remake). `Newest` is the pre-remake behaviour and
+/// the default; `Oldest` surfaces the longest-standing
+/// cards; `BalanceDesc` triages by the value still at
+/// risk on a card (the liability order); `ExpiringSoon`
+/// surfaces the cards closest to stranding their balance
+/// — the API layer places NULL expiries last, because a
+/// card that never expires is never about to strand
+/// anything. The API layer maps each variant to a fixed
+/// ORDER BY fragment — user input never reaches the SQL
+/// text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GiftCardSort {
+    Newest,
+    Oldest,
+    BalanceDesc,
+    ExpiringSoon,
+}
+
+/// Validate an admin gift-card-list `sort` parameter
+/// (admin gift cards remake): absent means
+/// [`GiftCardSort::Newest`]; an unknown value is an error
+/// naming the allowed set, in the style of
+/// [`validate_coupon_list_sort`].
+pub fn validate_gift_card_list_sort(sort: Option<&str>) -> Result<GiftCardSort, &'static str> {
+    match sort {
+        None | Some("newest") => Ok(GiftCardSort::Newest),
+        Some("oldest") => Ok(GiftCardSort::Oldest),
+        Some("balance_desc") => Ok(GiftCardSort::BalanceDesc),
+        Some("expiring_soon") => Ok(GiftCardSort::ExpiringSoon),
+        Some(_) => Err("sort must be one of: newest, oldest, balance_desc, expiring_soon"),
+    }
+}
+
 /// The admin return queue's sort orders (admin returns
 /// remake). `Newest` is the default archive order; the
 /// refund sorts work the money queue by size. `refund_poisha`
@@ -4498,6 +4532,35 @@ pub fn validate_coupon_deactivation_reason(raw: &str) -> Result<String, &'static
     Ok(trimmed.to_string())
 }
 
+/// Maximum length of an admin's gift-card disable reason,
+/// in characters (admin gift cards remake) — the same cap
+/// as the coupon deactivation reason: one vocabulary of
+/// admin reasons.
+pub const MAX_GIFT_CARD_DISABLE_REASON_CHARS: usize = 500;
+
+/// Validate an admin's reason for disabling a gift card
+/// (admin gift cards remake). The reason is REQUIRED on
+/// an admin disable: it is written into the audit detail
+/// and quoted in the notice to the store's owner, because
+/// disabling freezes value a card holder is actively
+/// trying to spend — the seller needs the reason to answer
+/// the holder and to fix the underlying problem. Enabling
+/// takes no reason (the coupon split). Blank is an error;
+/// the value is trimmed and may be at most
+/// [`MAX_GIFT_CARD_DISABLE_REASON_CHARS`] characters,
+/// counted in Unicode characters. Mirrors
+/// [`validate_coupon_deactivation_reason`].
+pub fn validate_gift_card_disable_reason(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("বন্ধ করার কারণ আবশ্যক (a disable reason is required)");
+    }
+    if trimmed.chars().count() > MAX_GIFT_CARD_DISABLE_REASON_CHARS {
+        return Err("বন্ধ করার কারণ সর্বোচ্চ ৫০০ অক্ষরের হতে হবে (disable reason must be at most 500 characters)");
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Maximum length of an admin's store suspension note, in
 /// characters (admin stores remake) — the same cap as the
 /// reviewer note: one vocabulary of admin reasons.
@@ -4975,6 +5038,32 @@ pub const NOTIFICATION_STORE_NEW_POST: &str = "store_new_post";
 /// the person who can still reach the recipient before
 /// the value lapses.
 pub const NOTIFICATION_GIFT_CARD_EXPIRING: &str = "gift_card_expiring";
+/// Admin gift cards remake: one of a store's gift cards
+/// was disabled by an admin. The body carries the admin's
+/// reason via [`NotificationVars::note`] (truncated for
+/// SMS — the full reason stands in the audit detail) and
+/// the card via [`NotificationVars::card_last4`] — never
+/// more than the last4: a notification body is not a place
+/// for a bearer credential. It must say the disable is the
+/// platform's act and is reversible: the balance is
+/// preserved, the card is not deleted, and an admin can
+/// re-enable it.
+pub const NOTIFICATION_GIFT_CARD_DISABLED: &str = "gift_card_disabled";
+/// Admin gift cards remake: a gift card an admin had
+/// disabled was re-enabled by an admin and can be spent
+/// again (its expiry, if any, still stands — enabling
+/// clears the freeze, never the clock). No note rides
+/// along — enabling takes none (the coupon split).
+pub const NOTIFICATION_GIFT_CARD_ENABLED: &str = "gift_card_enabled";
+/// Admin gift cards remake: an admin adjusted one of a
+/// store's gift cards' balance. The body carries the
+/// signed delta via [`NotificationVars::amount_poisha`]
+/// and the admin's note via [`NotificationVars::note`]
+/// (truncated for SMS — the full note stands on the
+/// ledger row). An adjustment rewrites the store's
+/// liability, so the owner hears about every one, in
+/// either direction.
+pub const NOTIFICATION_GIFT_CARD_ADJUSTED: &str = "gift_card_adjusted";
 
 /// The values a notification template renders (Wave 29).
 /// Every field is optional in effect: a kind uses the fields
@@ -5335,6 +5424,55 @@ pub fn render_body(kind: &str, vars: &NotificationVars) -> String {
                 vars.card_last4
             ),
         },
+        NOTIFICATION_GIFT_CARD_DISABLED => {
+            // The coupon-deactivated truncation rule: the
+            // SMS carries a shortened reason and points at
+            // the seller's gift-card page. The wording
+            // claims only what is true: the platform froze
+            // the card, its balance is preserved, nothing
+            // was deleted, and an admin can re-enable it.
+            let reason = if vars.note.is_empty() {
+                String::new()
+            } else {
+                let note: String = vars.note.chars().take(120).collect();
+                let ellipsis = if vars.note.chars().count() > 120 { "…" } else { "" };
+                format!(" কারণ: {note}{ellipsis}।")
+            };
+            format!(
+                "BD Marketplace: প্ল্যাটফর্ম আপনার স্টোর {store}-এর গিফট কার্ড ••{} বন্ধ করে দিয়েছে। কার্ডের ব্যালেন্স সংরক্ষিত আছে।{reason}",
+                vars.card_last4
+            )
+        }
+        NOTIFICATION_GIFT_CARD_ENABLED => format!(
+            "BD Marketplace: আপনার স্টোর {store}-এর গিফট কার্ড ••{} আবার চালু করা হয়েছে। কার্ডধারী আবার এটি খরচ করতে পারবেন।",
+            vars.card_last4
+        ),
+        NOTIFICATION_GIFT_CARD_ADJUSTED => {
+            // The note is the explanation the admin was
+            // required to give; the SMS carries it
+            // truncated (the full note stands on the
+            // ledger row). The delta is signed: a negative
+            // adjustment prints with its minus, so the
+            // owner sees value leave as plainly as arrive.
+            let note = if vars.note.is_empty() {
+                String::new()
+            } else {
+                let text: String = vars.note.chars().take(120).collect();
+                let ellipsis = if vars.note.chars().count() > 120 { "…" } else { "" };
+                format!(" কারণ: {text}{ellipsis}।")
+            };
+            match vars.amount_poisha {
+                Some(amount) => format!(
+                    "BD Marketplace: প্ল্যাটফর্ম আপনার স্টোর {store}-এর গিফট কার্ড ••{}-এর ব্যালেন্স সংশোধন করেছে ({})।{note}",
+                    vars.card_last4,
+                    format_taka(amount)
+                ),
+                None => format!(
+                    "BD Marketplace: প্ল্যাটফর্ম আপনার স্টোর {store}-এর গিফট কার্ড ••{}-এর ব্যালেন্স সংশোধন করেছে।{note}",
+                    vars.card_last4
+                ),
+            }
+        }
         _ => format!("BD Marketplace: অর্ডার #{short} সম্পর্কে একটি আপডেট আছে।"),
     }
 }
@@ -10012,6 +10150,12 @@ pub const GIFT_CARD_MAX_NOTE_CHARS: usize = 200;
 /// Longest recipient name on a card (Wave 60).
 pub const GIFT_CARD_MAX_RECIPIENT_CHARS: usize = 80;
 
+/// Longest admin adjustment note on a card (admin gift
+/// cards remake) — the same cap as the admin reason
+/// vocabulary. Before the remake the note had NO cap: an
+/// unbounded free-text field on a money-moving write.
+pub const GIFT_CARD_MAX_ADJUST_NOTE_CHARS: usize = 500;
+
 /// Ledger kind: the issuance movement (Wave 60). Delta is
 /// the card's full initial value, positive.
 pub const GIFT_CARD_LEDGER_ISSUE: &str = "issue";
@@ -11057,6 +11201,76 @@ mod tests {
         );
         assert!(validate_coupon_deactivation_reason(&"x".repeat(500)).is_ok());
         assert!(validate_coupon_deactivation_reason(&"x".repeat(501)).is_err());
+    }
+
+    #[test]
+    fn gift_card_disable_reason_validation() {
+        // Required, trimmed, capped at 500 characters —
+        // the coupon deactivation reason's exact shape.
+        assert!(validate_gift_card_disable_reason("").is_err());
+        assert!(validate_gift_card_disable_reason("   ").is_err());
+        assert_eq!(
+            validate_gift_card_disable_reason("  জাল কোড ছড়িয়ে পড়েছে  "),
+            Ok("জাল কোড ছড়িয়ে পড়েছে".to_string())
+        );
+        assert!(validate_gift_card_disable_reason(&"x".repeat(500)).is_ok());
+        assert!(validate_gift_card_disable_reason(&"x".repeat(501)).is_err());
+    }
+
+    #[test]
+    fn gift_card_list_sort_validation() {
+        assert_eq!(validate_gift_card_list_sort(None), Ok(GiftCardSort::Newest));
+        assert_eq!(
+            validate_gift_card_list_sort(Some("newest")),
+            Ok(GiftCardSort::Newest)
+        );
+        assert_eq!(
+            validate_gift_card_list_sort(Some("oldest")),
+            Ok(GiftCardSort::Oldest)
+        );
+        assert_eq!(
+            validate_gift_card_list_sort(Some("balance_desc")),
+            Ok(GiftCardSort::BalanceDesc)
+        );
+        assert_eq!(
+            validate_gift_card_list_sort(Some("expiring_soon")),
+            Ok(GiftCardSort::ExpiringSoon)
+        );
+        // Case-sensitive, and the error names the allowed set.
+        assert_eq!(
+            validate_gift_card_list_sort(Some("NEWEST")),
+            Err("sort must be one of: newest, oldest, balance_desc, expiring_soon")
+        );
+        assert!(validate_gift_card_list_sort(Some("code_asc")).is_err());
+    }
+
+    #[test]
+    fn gift_card_admin_notice_bodies() {
+        let mut vars = NotificationVars {
+            store_name: "ঢাকা ফ্যাশন".to_string(),
+            card_last4: "5N1D".to_string(),
+            ..Default::default()
+        };
+        // Disabled: the platform's act, the balance
+        // preserved, the reason quoted.
+        vars.note = "জাল কোড ছড়িয়ে পড়েছে".to_string();
+        let body = render_body(NOTIFICATION_GIFT_CARD_DISABLED, &vars);
+        assert!(body.contains("বন্ধ করে দিয়েছে"), "body: {body}");
+        assert!(body.contains("ব্যালেন্স সংরক্ষিত আছে"), "body: {body}");
+        assert!(body.contains("জাল কোড ছড়িয়ে পড়েছে"), "body: {body}");
+        assert!(body.contains("••5N1D"), "body: {body}");
+        // Enabled: spendable again, no note rides along.
+        vars.note = String::new();
+        let body = render_body(NOTIFICATION_GIFT_CARD_ENABLED, &vars);
+        assert!(body.contains("আবার চালু করা হয়েছে"), "body: {body}");
+        // Adjusted: the signed delta prints both ways.
+        vars.note = "হারানো কার্ডের মান ফেরত".to_string();
+        vars.amount_poisha = Some(10_000);
+        let body = render_body(NOTIFICATION_GIFT_CARD_ADJUSTED, &vars);
+        assert!(body.contains("সংশোধন করেছে (৳100)"), "body: {body}");
+        vars.amount_poisha = Some(-2_500);
+        let body = render_body(NOTIFICATION_GIFT_CARD_ADJUSTED, &vars);
+        assert!(body.contains("সংশোধন করেছে (-৳25)"), "body: {body}");
     }
 
     #[test]

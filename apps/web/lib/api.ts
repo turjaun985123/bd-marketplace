@@ -1064,6 +1064,72 @@ export function checkGiftCardBalance(code: string): Promise<GiftCardBalance> {
   return call("/v1/gift-cards/balance", { method: "POST", body: { code } });
 }
 
+/** Bangla label for a derived gift-card status (falls back to the raw value). */
+export function giftCardStatusLabel(status: string): string {
+  switch (status) {
+    case "active":
+      return "সক্রিয়";
+    case "disabled":
+      return "বন্ধ (জমা ব্যালেন্স সংরক্ষিত)";
+    case "expired":
+      return "মেয়াদোত্তীর্ণ";
+    case "depleted":
+      return "শেষ (পুরো খরচ হয়েছে)";
+    default:
+      return status;
+  }
+}
+
+/**
+ * One row of the ADMIN gift-card queue (admin gift cards
+ * remake): the operational fields only — no issuer note,
+ * no recipient label (both live on the admin detail), and
+ * never a code or hash.
+ */
+export interface AdminGiftCardListItem {
+  id: string;
+  store_id: string;
+  store_slug: string;
+  store_name: string;
+  code_prefix: string;
+  last4: string;
+  initial_amount_poisha: number;
+  balance_poisha: number;
+  redeemed_net_poisha: number;
+  status: string;
+  expires_at: string | null;
+  disabled: boolean;
+  created_at: string;
+}
+
+/**
+ * A page of the admin gift-card queue plus the
+ * whole-platform liability summary — the shared
+ * GiftCardStats split, filter-independent, reconciling
+ * with the admin metrics endpoint.
+ */
+export interface AdminGiftCardList {
+  items: AdminGiftCardListItem[];
+  total: number;
+  page: number;
+  limit: number;
+  summary: GiftCardStats;
+}
+
+/**
+ * The ADMIN gift-card detail (admin gift cards remake):
+ * the full card plus its ledger, its issuer (masked
+ * phone) and the platform's audit history with the card.
+ */
+export interface AdminGiftCardDetail extends GiftCard {
+  issued_by_user_id: string | null;
+  issuer_phone_masked: string | null;
+  ledger: GiftCardLedgerEntry[];
+  /** Full ledger length — `ledger` carries the 50 newest. */
+  ledger_total: number;
+  audit_entries: AdminAuditEntry[];
+}
+
 /** GET /v1/admin/gift-cards — every store's cards, searchable. */
 export function listAdminGiftCards(
   token: string,
@@ -1071,36 +1137,44 @@ export function listAdminGiftCards(
     q?: string;
     storeId?: string;
     status?: string;
+    sort?: string;
     page?: number;
     limit?: number;
   }
-): Promise<GiftCardList> {
+): Promise<AdminGiftCardList> {
   const search = new URLSearchParams();
   if (params?.q) search.set("q", params.q);
   if (params?.storeId) search.set("store_id", params.storeId);
   if (params?.status) search.set("status", params.status);
+  if (params?.sort) search.set("sort", params.sort);
   if (params?.page) search.set("page", String(params.page));
   if (params?.limit) search.set("limit", String(params.limit));
   const qs = search.toString();
   return call(`/v1/admin/gift-cards${qs ? `?${qs}` : ""}`, { token });
 }
 
-/** GET /v1/admin/gift-cards/{id} — one card + ledger, for support. */
+/** GET /v1/admin/gift-cards/{id} — one card + ledger + audit history, for support. */
 export function getAdminGiftCard(
   token: string,
   id: string
-): Promise<GiftCardDetail> {
+): Promise<AdminGiftCardDetail> {
   return call(`/v1/admin/gift-cards/${encodeURIComponent(id)}`, { token });
 }
 
-/** POST /v1/admin/gift-cards/{id}/disable — freeze any card (audited). */
+/**
+ * POST /v1/admin/gift-cards/{id}/disable — freeze any card
+ * (audited; a reason is REQUIRED and is sent to the store
+ * owner; disabling an already-disabled card is a 409).
+ */
 export function disableAdminGiftCard(
   token: string,
-  id: string
+  id: string,
+  reason: string
 ): Promise<GiftCard> {
   return call(`/v1/admin/gift-cards/${encodeURIComponent(id)}/disable`, {
     method: "POST",
     token,
+    body: { reason },
   });
 }
 

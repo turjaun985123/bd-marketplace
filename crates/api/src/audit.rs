@@ -80,6 +80,20 @@
 //!   coupon endpoints are audited; a seller's own coupon
 //!   management is routine self-management, not a
 //!   platform action (the `qna.hide` rule).
+//! - `gift_card.disable` — target `gift_card`, detail
+//!   `{store_id, reason}` (admin gift cards remake: the
+//!   reason is REQUIRED — it is also quoted in the notice
+//!   to the store's owner), `gift_card.enable` — detail
+//!   `{store_id, previous_reason}` (the outgoing disable's
+//!   reason, preserved here because the disable state
+//!   itself is a bare timestamp — the product-restore
+//!   rule), `gift_card.adjust` — detail `{delta_poisha,
+//!   balance_before_poisha, balance_after_poisha, note}`
+//!   (the note was in the ledger row's note from Wave 60;
+//!   the remake adds it here too, so the audit page tells
+//!   the whole story without a second lookup). The card's
+//!   code and its hash are NEVER detail values — the
+//!   target id and last4-free context only.
 //! - `user.set_admin`, `user.unset_admin` — target `user`,
 //!   detail `{is_admin}` (admin users remake): the admin-flag
 //!   toggle is the platform's most privileged write, and

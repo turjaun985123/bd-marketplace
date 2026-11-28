@@ -84,6 +84,35 @@
 //! card's expiry is a week or less away — the stamp and
 //! the outbox row commit together, so the reminder is
 //! exactly-once.
+//!
+//! Admin gift cards remake: the admin surface was rebuilt
+//! to the remake standard. The headline change is the
+//! SEARCH: Wave 60 matched `code_prefix` by unescaped
+//! substring, which made a stored fragment of the bearer
+//! credential a fuzzy-search column — positional probing
+//! (`bdgc__A`, `bdgc___A`, …) could recover the 12-char
+//! prefix in a few hundred unthrottled, unaudited queries.
+//! The prefix and last4 are displayed to admins by design,
+//! so the leak was bounded, but a credential fragment must
+//! never be a search oracle. The remake searches by store
+//! slug (LIKE-escaped), by last4 (exact), and by FULL code
+//! (normalised, then hash-compared — the public
+//! balance-check pipeline, so a support lookup finds
+//! exactly the card the holder holds, and nothing about a
+//! partial code). The admin list also gained the
+//! whole-platform liability summary (the shared
+//! [`gift_card_stats`] split the overview reconciles to),
+//! domain-validated sorts, and a purpose-built row without
+//! the issuer's note / recipient label; the admin detail
+//! gained the card's audit history and its issuer. The
+//! mutations follow the mutation canon: a disable REQUIRES
+//! a reason, a no-op disable/enable is a 409 that writes
+//! nothing, every mutation's audit row carries its detail,
+//! and the store owner is notified inside the same
+//! transaction (Wave 60 notified nobody). The SELLER
+//! disable/enable path is deliberately unchanged: a
+//! seller's own freeze is documented as idempotent state,
+//! not an event.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -91,13 +120,15 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use domain::{
     gift_card_applicable_poisha, gift_card_display_prefix, gift_card_last4, gift_card_status,
-    normalize_gift_card_code, validate_gift_card_adjust, validate_gift_card_bulk_count,
-    validate_gift_card_issue, GIFT_CARD_CODE_PREFIX, GIFT_CARD_CODE_RANDOM_CHARS,
+    mask_phone, normalize_gift_card_code, search_like_pattern, validate_gift_card_adjust,
+    validate_gift_card_bulk_count, validate_gift_card_disable_reason, validate_gift_card_issue,
+    validate_gift_card_list_sort, GiftCardSort, GIFT_CARD_CODE_PREFIX, GIFT_CARD_CODE_RANDOM_CHARS,
     GIFT_CARD_DEFAULT_VALIDITY_DAYS, GIFT_CARD_LEDGER_ADMIN_ADJUST, GIFT_CARD_LEDGER_CANCEL_RESTORE,
     GIFT_CARD_LEDGER_ISSUE, GIFT_CARD_LEDGER_REDEEM, GIFT_CARD_LEDGER_RETURN_RESTORE,
-    GIFT_CARD_EXPIRY_REMINDER_WINDOW_DAYS, GIFT_CARD_MAX_VALIDITY_DAYS,
-    GIFT_CARD_VALIDITY_SETTING_KEY, NOTIFICATION_GIFT_CARD_EXPIRING, STORE_ACTION_MANAGE_PAYOUTS,
-    STORE_ACTION_VIEW_FINANCES,
+    GIFT_CARD_EXPIRY_REMINDER_WINDOW_DAYS, GIFT_CARD_MAX_ADJUST_NOTE_CHARS,
+    GIFT_CARD_MAX_VALIDITY_DAYS, GIFT_CARD_VALIDITY_SETTING_KEY, NOTIFICATION_GIFT_CARD_ADJUSTED,
+    NOTIFICATION_GIFT_CARD_DISABLED, NOTIFICATION_GIFT_CARD_ENABLED,
+    NOTIFICATION_GIFT_CARD_EXPIRING, STORE_ACTION_MANAGE_PAYOUTS, STORE_ACTION_VIEW_FINANCES,
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -107,7 +138,8 @@ use uuid::Uuid;
 
 use crate::access::{require_role, resolve_scoped_store, seller_access};
 use crate::admin::{platform_setting_i64, require_admin};
-use crate::audit::record_admin_action;
+use crate::audit::{list_audit_for_target, record_admin_action, AdminAuditEntry};
+use crate::notices::enqueue_gift_card_status_notice;
 use crate::auth::AuthUser;
 use crate::products::clamp_pagination;
 use crate::{ApiError, AppState};
@@ -265,6 +297,92 @@ pub struct GiftCardList {
     pub total: i64,
     pub page: i64,
     pub limit: i64,
+}
+
+/// One row of the ADMIN card list (admin gift cards
+/// remake): the operational fields only. Deliberately NOT
+/// the shared [`GiftCardView`]: the issuer's free-text
+/// `note` and the `recipient_name` label are issuance
+/// context, not queue-triage data, and a list that renders
+/// a hundred rows should not spray them across the screen
+/// — both remain on the admin DETAIL, where an admin
+/// opened one card on purpose. There is no holder field:
+/// a gift card is a bearer instrument, whoever holds the
+/// code holds the value, and no column records a holder.
+#[derive(Debug, Serialize)]
+pub struct AdminGiftCardListItem {
+    pub id: Uuid,
+    pub store_id: Uuid,
+    pub store_slug: String,
+    pub store_name: String,
+    pub code_prefix: String,
+    pub last4: String,
+    pub initial_amount_poisha: i64,
+    pub balance_poisha: i64,
+    pub redeemed_net_poisha: i64,
+    pub status: String,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub disabled: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+fn admin_card_item(row: &GiftCardRow, now: DateTime<Utc>) -> AdminGiftCardListItem {
+    let view = card_view(row, now);
+    AdminGiftCardListItem {
+        id: view.id,
+        store_id: view.store_id,
+        store_slug: view.store_slug,
+        store_name: view.store_name,
+        code_prefix: view.code_prefix,
+        last4: view.last4,
+        initial_amount_poisha: view.initial_amount_poisha,
+        balance_poisha: view.balance_poisha,
+        redeemed_net_poisha: view.redeemed_net_poisha,
+        status: view.status,
+        expires_at: view.expires_at,
+        disabled: view.disabled,
+        created_at: view.created_at,
+    }
+}
+
+/// A page of the admin queue plus its whole-platform
+/// summary (admin gift cards remake). The summary is the
+/// shared [`GiftCardStats`] over ALL cards — deliberately
+/// filter-INDEPENDENT (the coupons/users canon): it is the
+/// platform's gift-card liability picture, the same split
+/// the admin metrics endpoint reports, and it must not
+/// shrink because an admin filtered the queue.
+#[derive(Debug, Serialize)]
+pub struct AdminGiftCardList {
+    pub items: Vec<AdminGiftCardListItem>,
+    pub total: i64,
+    pub page: i64,
+    pub limit: i64,
+    pub summary: GiftCardStats,
+}
+
+/// The ADMIN card detail (admin gift cards remake): the
+/// full card (the shared view, issuer note and recipient
+/// label included — one card, opened on purpose), its
+/// ledger, and the platform's own history with the card.
+/// `issued_by_user_id` + `issuer_phone_masked` name the
+/// issuer the way the audit read side names an admin
+/// (masked phone); Wave 60 stored the issuer on the card
+/// and exposed it nowhere. `ledger_total` counts the FULL
+/// ledger — the rows are the 50 most recent, and the total
+/// says when the list is truncated instead of hiding it.
+/// The seller detail ([`GiftCardDetail`]) deliberately
+/// does NOT gain the audit entries: a seller sees their
+/// own card and its movements, not the platform's file.
+#[derive(Debug, Serialize)]
+pub struct AdminGiftCardDetail {
+    #[serde(flatten)]
+    pub card: GiftCardView,
+    pub issued_by_user_id: Option<Uuid>,
+    pub issuer_phone_masked: Option<String>,
+    pub ledger: Vec<GiftCardLedgerEntry>,
+    pub ledger_total: i64,
+    pub audit_entries: Vec<AdminAuditEntry>,
 }
 
 /// Aggregate figures over one store's cards, or the whole
@@ -823,44 +941,89 @@ pub async fn enable_gift_card_handler(
 // Admin endpoints
 // ---------------------------------------------------------------------
 
-/// The admin list query (Wave 60).
+/// The admin list query (Wave 60, remade). `store_id` is
+/// a String parsed inside the handler: a Uuid-typed field
+/// would turn a malformed value into the extractor's
+/// PLAIN-TEXT 400 instead of the API's JSON error (the
+/// returns remake's fix 1).
 #[derive(Debug, Deserialize)]
 pub struct AdminGiftCardListQuery {
     pub q: Option<String>,
-    pub store_id: Option<Uuid>,
+    pub store_id: Option<String>,
     pub status: Option<String>,
+    pub sort: Option<String>,
     pub page: Option<i64>,
     pub limit: Option<i64>,
 }
 
-/// GET /v1/admin/gift-cards (Wave 60): every store's
-/// cards, searchable by code prefix, last4 or store slug —
-/// the support view. Codes and hashes never appear.
+/// The admin queue's ORDER BY fragments (admin gift cards
+/// remake): one fixed fragment per validated sort, each
+/// ending in the id tiebreaker — user input never reaches
+/// the SQL text. `expiring_soon` places NULL expiries
+/// LAST: a card that never expires is never about to
+/// strand its balance.
+fn admin_gift_card_order_by(sort: GiftCardSort) -> &'static str {
+    match sort {
+        GiftCardSort::Newest => "gc.created_at DESC, gc.id DESC",
+        GiftCardSort::Oldest => "gc.created_at ASC, gc.id ASC",
+        GiftCardSort::BalanceDesc => "gc.balance_poisha DESC, gc.created_at DESC, gc.id DESC",
+        GiftCardSort::ExpiringSoon => "gc.expires_at ASC NULLS LAST, gc.id ASC",
+    }
+}
+
+/// GET /v1/admin/gift-cards: every store's cards — the
+/// support queue, remade to the list canon (envelope +
+/// whole-platform summary, fail-closed filters,
+/// domain-validated sort).
+///
+/// SEARCH, redesigned by the remake (see the module doc
+/// for the oracle audit): the query matches a store slug
+/// (LIKE-escaped substring), a last4 (EXACT — the fragment
+/// support reads off the physical card), or a FULL code —
+/// normalised and hash-compared, the public balance-check
+/// pipeline, so pasting the code a holder reads out finds
+/// exactly their card. The Wave 60 `code_prefix` substring
+/// match is GONE: a bearer credential's fragment is never
+/// a fuzzy-search column. Codes and hashes never appear in
+/// the response.
 pub async fn admin_list_gift_cards_handler(
     State(state): State<AppState>,
     user: AuthUser,
     Query(query): Query<AdminGiftCardListQuery>,
-) -> Result<Json<GiftCardList>, ApiError> {
+) -> Result<Json<AdminGiftCardList>, ApiError> {
     let pool = state.require_pool()?;
     require_admin(&state, &user).await?;
     validate_status_filter(query.status.as_deref())?;
+    let sort = validate_gift_card_list_sort(query.sort.as_deref()).map_err(ApiError::bad_request)?;
+    let store_id = match clean_optional(query.store_id) {
+        None => None,
+        Some(raw) => Some(raw.parse::<Uuid>().map_err(|_| {
+            ApiError::bad_request("স্টোরের আইডি সঠিক নয় — store filter is not a valid id")
+        })?),
+    };
     let (page, limit) = clamp_pagination(query.page, query.limit);
     let offset = (page - 1) * limit;
     let q = clean_optional(query.q);
-    let pattern = q.as_ref().map(|text| format!("%{}%", text));
+    let slug_pattern = q.as_ref().map(|text| search_like_pattern(text));
     let last4 = q.as_ref().map(|text| text.trim().to_uppercase());
+    let code_hash = q
+        .as_ref()
+        .and_then(|text| normalize_gift_card_code(text))
+        .map(|normalised| hash_gift_card_code(&normalised));
+    let order_by = admin_gift_card_order_by(sort);
     let total: i64 = sqlx::query_scalar(&format!(
         "SELECT COUNT(*)::bigint FROM gift_cards gc \
          JOIN stores s ON s.id = gc.store_id \
          WHERE ($2::uuid IS NULL OR gc.store_id = $2) \
-           AND ($3::text IS NULL OR gc.code_prefix ILIKE $3 \
-                OR gc.last4 = $4 OR s.slug ILIKE $3) \
+           AND ($3::text IS NULL OR s.slug ILIKE $3 \
+                OR gc.last4 = $4 OR gc.code_hash = $5) \
            AND {STATUS_FILTER}"
     ))
     .bind(query.status.as_deref())
-    .bind(query.store_id)
-    .bind(pattern.as_deref())
+    .bind(store_id)
+    .bind(slug_pattern.as_deref())
     .bind(last4.as_deref())
+    .bind(code_hash.as_deref())
     .fetch_one(pool)
     .await
     .map_err(|e| ApiError::internal("count admin gift cards", e))?;
@@ -868,71 +1031,154 @@ pub async fn admin_list_gift_cards_handler(
         "SELECT {CARD_COLUMNS} FROM gift_cards gc \
          JOIN stores s ON s.id = gc.store_id \
          WHERE ($2::uuid IS NULL OR gc.store_id = $2) \
-           AND ($3::text IS NULL OR gc.code_prefix ILIKE $3 \
-                OR gc.last4 = $4 OR s.slug ILIKE $3) \
+           AND ($3::text IS NULL OR s.slug ILIKE $3 \
+                OR gc.last4 = $4 OR gc.code_hash = $5) \
            AND {STATUS_FILTER} \
-         ORDER BY gc.created_at DESC, gc.id DESC LIMIT $5 OFFSET $6"
+         ORDER BY {order_by} LIMIT $6 OFFSET $7"
     ))
     .bind(query.status.as_deref())
-    .bind(query.store_id)
-    .bind(pattern.as_deref())
+    .bind(store_id)
+    .bind(slug_pattern.as_deref())
     .bind(last4.as_deref())
+    .bind(code_hash.as_deref())
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("list admin gift cards", e))?;
+    let summary = gift_card_stats(pool, None).await?;
     let now = Utc::now();
-    Ok(Json(GiftCardList {
-        items: rows.iter().map(|row| card_view(row, now)).collect(),
+    Ok(Json(AdminGiftCardList {
+        items: rows.iter().map(|row| admin_card_item(row, now)).collect(),
         total,
         page,
         limit,
+        summary,
     }))
 }
 
-/// GET /v1/admin/gift-cards/:id (Wave 60): one card plus
-/// its ledger, for support.
+/// GET /v1/admin/gift-cards/:id: one card plus its ledger,
+/// its issuer and the platform's audit history with it —
+/// the support detail, remade. The card itself is the full
+/// shared view (issuer note + recipient label included:
+/// one card, opened on purpose).
 pub async fn admin_get_gift_card_handler(
     State(state): State<AppState>,
     user: AuthUser,
     Path(card_id): Path<Uuid>,
-) -> Result<Json<GiftCardDetail>, ApiError> {
+) -> Result<Json<AdminGiftCardDetail>, ApiError> {
     let pool = state.require_pool()?;
     require_admin(&state, &user).await?;
     let row = load_card_row(pool, card_id)
         .await?
         .ok_or_else(|| ApiError::not_found("গিফট কার্ড পাওয়া যায়নি — gift card not found"))?;
+    let (issued_by, issuer_phone): (Option<Uuid>, Option<String>) = sqlx::query_as(
+        "SELECT gc.issued_by_user_id, u.phone FROM gift_cards gc \
+         LEFT JOIN users u ON u.id = gc.issued_by_user_id WHERE gc.id = $1",
+    )
+    .bind(card_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("load gift card issuer", e))?;
     let ledger = load_card_ledger(pool, card_id).await?;
-    Ok(Json(GiftCardDetail {
+    let ledger_total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM gift_card_ledger WHERE gift_card_id = $1",
+    )
+    .bind(card_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("count gift card ledger", e))?;
+    let audit_entries = list_audit_for_target(pool, "gift_card", &card_id.to_string(), 20).await?;
+    Ok(Json(AdminGiftCardDetail {
         card: card_view(&row, Utc::now()),
+        issued_by_user_id: issued_by,
+        issuer_phone_masked: issuer_phone.as_deref().map(mask_phone),
         ledger,
+        ledger_total,
+        audit_entries,
     }))
 }
 
-/// Shared admin disable/enable (Wave 60): the state write
-/// and its audit row commit together.
+/// Admin disable input (admin gift cards remake). The
+/// reason is REQUIRED — see
+/// [`domain::validate_gift_card_disable_reason`].
+#[derive(Debug, Deserialize)]
+pub struct DisableGiftCardInput {
+    pub reason: String,
+}
+
+/// Shared admin disable/enable, remade to the mutation
+/// canon: validation (400) → row lock → legality (a no-op
+/// is a 409 that writes NOTHING — Wave 60 returned 200,
+/// rewrote `disabled_at`, losing the original freeze
+/// moment, and stacked a duplicate audit row) → ONE
+/// transaction carrying the state write, ONE audit row
+/// with its detail, and the notice to the store's owner.
+/// Enabling preserves the outgoing disable's reason in its
+/// own audit detail (the product-restore rule), because
+/// the disable state itself is a bare timestamp with no
+/// reason column.
 async fn admin_set_card_disabled(
     state: &AppState,
     user: &AuthUser,
     card_id: Uuid,
     disabled: bool,
+    reason: Option<&str>,
 ) -> Result<GiftCardView, ApiError> {
     let pool = state.require_pool()?;
     require_admin(state, user).await?;
+    let reason = if disabled {
+        Some(
+            validate_gift_card_disable_reason(reason.unwrap_or(""))
+                .map_err(ApiError::bad_request)?,
+        )
+    } else {
+        None
+    };
     let mut tx = pool
         .begin()
         .await
         .map_err(|e| ApiError::internal("begin admin gift card transaction", e))?;
-    let exists: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM gift_cards WHERE id = $1 FOR UPDATE")
-            .bind(card_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| ApiError::internal("lock gift card for admin action", e))?;
-    if exists.is_none() {
+    let locked: Option<(Option<DateTime<Utc>>, Uuid)> = sqlx::query_as(
+        "SELECT disabled_at, store_id FROM gift_cards WHERE id = $1 FOR UPDATE",
+    )
+    .bind(card_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("lock gift card for admin action", e))?;
+    let Some((disabled_at, store_id)) = locked else {
         return Err(ApiError::not_found("গিফট কার্ড পাওয়া যায়নি — gift card not found"));
+    };
+    if disabled_at.is_some() == disabled {
+        return Err(ApiError::conflict(if disabled {
+            "কার্ডটি ইতিমধ্যে বন্ধ আছে (the card is already disabled)"
+        } else {
+            "কার্ডটি ইতিমধ্যে চালু আছে (the card is already enabled)"
+        }));
     }
+    let previous_reason: Option<String> = if disabled {
+        None
+    } else {
+        sqlx::query_scalar(
+            "SELECT detail->>'reason' FROM admin_audit_log \
+             WHERE action = 'gift_card.disable' AND target_type = 'gift_card' \
+               AND target_id = $1 \
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(card_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("read previous disable reason", e))?
+        .flatten()
+    };
+    let (store_name, last4): (String, String) = sqlx::query_as(
+        "SELECT s.name, gc.last4 FROM gift_cards gc \
+         JOIN stores s ON s.id = gc.store_id WHERE gc.id = $1",
+    )
+    .bind(card_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("load gift card notice context", e))?;
     sqlx::query(
         "UPDATE gift_cards SET disabled_at = CASE WHEN $2 THEN now() ELSE NULL END, \
          updated_at = now() WHERE id = $1",
@@ -942,15 +1188,32 @@ async fn admin_set_card_disabled(
     .execute(&mut *tx)
     .await
     .map_err(|e| ApiError::internal("admin set gift card disabled state", e))?;
+    let (action, detail, kind, note) = if disabled {
+        (
+            "gift_card.disable",
+            serde_json::json!({ "store_id": store_id, "reason": reason.as_deref() }),
+            NOTIFICATION_GIFT_CARD_DISABLED,
+            reason.as_deref(),
+        )
+    } else {
+        (
+            "gift_card.enable",
+            serde_json::json!({ "store_id": store_id, "previous_reason": previous_reason }),
+            NOTIFICATION_GIFT_CARD_ENABLED,
+            None,
+        )
+    };
     record_admin_action(
         &mut *tx,
         user.user_id,
-        if disabled { "gift_card.disable" } else { "gift_card.enable" },
+        action,
         "gift_card",
         Some(&card_id.to_string()),
-        None,
+        Some(detail),
     )
     .await?;
+    enqueue_gift_card_status_notice(&mut tx, store_id, &store_name, &last4, kind, note, None)
+        .await?;
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("commit admin gift card action", e))?;
@@ -960,25 +1223,34 @@ async fn admin_set_card_disabled(
     Ok(card_view(&row, Utc::now()))
 }
 
-/// POST /v1/admin/gift-cards/:id/disable (Wave 60):
-/// freeze any store's card — the fraud / chargeback
-/// lever. Audited.
+/// POST /v1/admin/gift-cards/:id/disable: freeze any
+/// store's card — the fraud / chargeback lever. Audited,
+/// reason required, owner notified. The body extractor is
+/// OPTIONAL so the guard order holds: a non-admin posting
+/// without a body gets the 403 from `require_admin`, not a
+/// body-parse 400 (the coupons remake's shape).
 pub async fn admin_disable_gift_card_handler(
     State(state): State<AppState>,
     user: AuthUser,
     Path(card_id): Path<Uuid>,
+    body: Option<Json<DisableGiftCardInput>>,
 ) -> Result<Json<GiftCardView>, ApiError> {
-    Ok(Json(admin_set_card_disabled(&state, &user, card_id, true).await?))
+    let reason = body.as_ref().map(|Json(input)| input.reason.as_str());
+    Ok(Json(
+        admin_set_card_disabled(&state, &user, card_id, true, reason).await?,
+    ))
 }
 
-/// POST /v1/admin/gift-cards/:id/enable (Wave 60):
-/// unfreeze. Audited.
+/// POST /v1/admin/gift-cards/:id/enable: unfreeze. Takes
+/// no reason (the coupon split). Audited, owner notified.
 pub async fn admin_enable_gift_card_handler(
     State(state): State<AppState>,
     user: AuthUser,
     Path(card_id): Path<Uuid>,
 ) -> Result<Json<GiftCardView>, ApiError> {
-    Ok(Json(admin_set_card_disabled(&state, &user, card_id, false).await?))
+    Ok(Json(
+        admin_set_card_disabled(&state, &user, card_id, false, None).await?,
+    ))
 }
 
 /// Admin balance-adjust input (Wave 60). The note is
@@ -990,13 +1262,19 @@ pub struct AdjustGiftCardInput {
     pub note: String,
 }
 
-/// POST /v1/admin/gift-cards/:id/adjust (Wave 60): correct
-/// a card's balance by a signed delta (never below zero),
-/// with a ledger row and an audit row in the same
-/// transaction. This is the support-recovery lever for a
-/// card whose value was lost to a bug or a dispute — it
-/// moves no money by itself; it rewrites store liability,
-/// which is why it is admin-only and audited.
+/// POST /v1/admin/gift-cards/:id/adjust (Wave 60, remade):
+/// correct a card's balance by a signed delta (never below
+/// zero; deliberately MAY exceed the issued amount — a
+/// goodwill top-up over the issue value is a pinned,
+/// legitimate use, so there is no upper cap), with a
+/// ledger row, an audit row and a notice to the store's
+/// owner in the same transaction. The remake capped the
+/// note at 500 characters (it was unbounded) and added the
+/// note to the audit detail. This is the support-recovery
+/// lever for a card whose value was lost to a bug or a
+/// dispute — it moves no money by itself; it rewrites
+/// store liability, which is why it is admin-only and
+/// audited.
 pub async fn admin_adjust_gift_card_handler(
     State(state): State<AppState>,
     user: AuthUser,
@@ -1011,19 +1289,33 @@ pub async fn admin_adjust_gift_card_handler(
             "সংশোধনের কারণ লিখুন — an adjustment needs a note explaining it",
         ));
     }
+    if note.chars().count() > GIFT_CARD_MAX_ADJUST_NOTE_CHARS {
+        return Err(ApiError::bad_request(
+            "সংশোধনের কারণ সর্বোচ্চ ৫০০ অক্ষরের হতে হবে — an adjustment note must be at most 500 characters",
+        ));
+    }
     let mut tx = pool
         .begin()
         .await
         .map_err(|e| ApiError::internal("begin gift card adjust transaction", e))?;
-    let balance: Option<i64> =
-        sqlx::query_scalar("SELECT balance_poisha FROM gift_cards WHERE id = $1 FOR UPDATE")
-            .bind(card_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| ApiError::internal("lock gift card for adjustment", e))?;
-    let Some(balance) = balance else {
+    let locked: Option<(i64, Uuid)> = sqlx::query_as(
+        "SELECT balance_poisha, store_id FROM gift_cards WHERE id = $1 FOR UPDATE",
+    )
+    .bind(card_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("lock gift card for adjustment", e))?;
+    let Some((balance, store_id)) = locked else {
         return Err(ApiError::not_found("গিফট কার্ড পাওয়া যায়নি — gift card not found"));
     };
+    let (store_name, last4): (String, String) = sqlx::query_as(
+        "SELECT s.name, gc.last4 FROM gift_cards gc \
+         JOIN stores s ON s.id = gc.store_id WHERE gc.id = $1",
+    )
+    .bind(card_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("load gift card notice context", e))?;
     let new_balance = validate_gift_card_adjust(balance, input.delta_poisha).map_err(|e| {
         ApiError::bad_request(format!("ব্যালেন্স সংশোধন করা যাচ্ছে না — {e}"))
     })?;
@@ -1055,7 +1347,18 @@ pub async fn admin_adjust_gift_card_handler(
             "delta_poisha": input.delta_poisha,
             "balance_before_poisha": balance,
             "balance_after_poisha": new_balance,
+            "note": note,
         })),
+    )
+    .await?;
+    enqueue_gift_card_status_notice(
+        &mut tx,
+        store_id,
+        &store_name,
+        &last4,
+        NOTIFICATION_GIFT_CARD_ADJUSTED,
+        Some(&note),
+        Some(input.delta_poisha),
     )
     .await?;
     tx.commit()

@@ -259,7 +259,14 @@ async fn wave60_admin_disable_adjust_and_audit() {
     // the audit log gains exactly one gift_card.disable row
     // naming this card.
     let uri = format!("/v1/admin/gift-cards/{card_id}/disable");
-    let (status, view) = call(&app, Method::POST, &uri, None, Some(&admin)).await;
+    let (status, view) = call(
+        &app,
+        Method::POST,
+        &uri,
+        Some(json!({ "reason": "suspected fraud — code shared publicly" })),
+        Some(&admin),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "admin disable: {view}");
     assert_eq!(view["status"], "disabled");
     assert_eq!(audit_count(&pool, "gift_card.disable").await, 1);
