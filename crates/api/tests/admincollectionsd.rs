@@ -102,7 +102,7 @@ async fn create_collection(app: &Router, admin: &str, slug: &str, title: &str) -
 /// The admin list's ids in home order (one page, limit 100).
 async fn list_ids(app: &Router, admin: &str) -> Vec<String> {
     let (status, list) = call(
-        &app,
+        app,
         Method::GET,
         "/v1/admin/collections?limit=100",
         None,
