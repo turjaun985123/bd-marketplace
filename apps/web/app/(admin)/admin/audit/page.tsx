@@ -27,6 +27,8 @@ const ACTION_OPTIONS = [
   "coupon.deactivate",
   "coupon.reactivate",
   "coupon.update_terms",
+  "user.set_admin",
+  "user.unset_admin",
 ];
 
 /**

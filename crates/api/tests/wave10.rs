@@ -1,6 +1,7 @@
 //! Wave 10 integration test: the platform admin — the `is_admin`
-//! guard (non-admins get 403 on every admin endpoint), promotion
-//! by direct SQL (there is deliberately no promotion endpoint),
+//! guard (non-admins get 403 on every admin endpoint), the FIRST
+//! admin promoted by direct SQL (no endpoint can create one;
+//! admins can then toggle OTHER users' flags via the API — §8),
 //! overview metrics, the payout processing lifecycle (approve ->
 //! mark-paid, reject restores the seller's available balance),
 //! store suspension (products vanish from the public listing,
@@ -273,7 +274,9 @@ async fn wave10_admin_panel_flow() {
         assert_eq!(status, StatusCode::FORBIDDEN, "non-admin GET {uri}: {body}");
     }
 
-    // 2. Promotion happens by SQL — there is no endpoint for it.
+    // 2. The FIRST admin is promoted by SQL — no endpoint can
+    // create one (migration 0013); §8 pins the toggle endpoint
+    // admins use on OTHER users afterwards.
     sqlx::query("UPDATE users SET is_admin = true WHERE phone = '+8801711111111'")
         .execute(&pool)
         .await
@@ -690,12 +693,13 @@ async fn wave10_admin_panel_flow() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "seller patch users: {body}");
 
-    // The admin user list finds people by phone substring and
-    // reports store counts.
+    // The admin user list finds people by exact phone (the
+    // admin users remake's phone discipline) and reports
+    // store counts.
     let (status, list) = call(
         &app,
         Method::GET,
-        "/v1/admin/users?q=16444",
+        "/v1/admin/users?q=01644444444",
         None,
         Some(&admin),
     )
@@ -709,7 +713,7 @@ async fn wave10_admin_panel_flow() {
     let (status, list) = call(
         &app,
         Method::GET,
-        "/v1/admin/users?q=17222",
+        "/v1/admin/users?q=01722222222",
         None,
         Some(&admin),
     )

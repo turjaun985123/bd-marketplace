@@ -110,7 +110,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use domain::{
-    bn_to_en_digits, can_transition_payout, default_shipment_aged_hours,
+    assess_buyer_risk, bn_to_en_digits, can_transition_payout, default_shipment_aged_hours,
     is_valid_payout_status, mask_phone, normalize_bd_phone, parse_setting_i64,
     search_like_pattern, shipment_aged_setting_key, to_local_phone,
     validate_admin_product_list_sort, validate_advance_bps, validate_advance_threshold,
@@ -119,7 +119,8 @@ use domain::{
     validate_plan_free_product_cap, validate_product_restore_note,
     validate_product_takedown_reason, validate_promotion_price_per_day,
     validate_shipment_list_sort, validate_store_list_sort, validate_subscription_price,
-    validate_suspension_note, OrderSort, PayoutSort, ProductSort, ShipmentSort, StoreSort,
+    validate_suspension_note, validate_user_list_sort, BuyerRiskInputs, OrderSort, PayoutSort,
+    ProductSort, ShipmentSort, StoreSort, UserSort,
     ADVANCE_PERCENT_BPS_KEY, ADVANCE_THRESHOLD_KEY, COMMISSION_BPS_KEY, KYC_PAYOUT_GATE_KEY,
     MIN_PAYOUT_KEY, MIN_PAYOUT_POISHA, NOTIFICATION_PRODUCT_RESTORED,
     NOTIFICATION_PRODUCT_TAKEN_DOWN, NOTIFICATION_STORE_REACTIVATED, NOTIFICATION_STORE_SUSPENDED,
@@ -132,7 +133,9 @@ use uuid::Uuid;
 
 use crate::audit::{list_audit_for_target, record_admin_action, AdminAuditEntry};
 use crate::auth::{load_user, AuthUser, User};
+use crate::loyalty::loyalty_balance;
 use crate::metrics::STALE_SHIPMENT_MINUTES;
+use crate::risk::buyer_risk_for_user;
 use crate::orders::{load_order, Order};
 use crate::payouts::{Earnings, Payout};
 use crate::shipments::{
@@ -3115,76 +3118,760 @@ pub async fn get_payout_detail(
     })
 }
 
-/// A user as the admin sees them: the public user fields plus how
-/// many stores they own.
-#[derive(Debug, Serialize, FromRow)]
+/// The raw admin user row: the phone lives ONLY inside this
+/// struct; every serialized view is built from it through
+/// [`AdminUser::from_row`], which masks (the stores rule).
+/// The four Wave 17 risk inputs ride along from ONE lateral
+/// aggregate in the projection, and the verdict is computed
+/// in Rust by the domain fn — the SQL never embeds the risk
+/// policy (the domain rule).
+#[derive(Debug, FromRow)]
+struct AdminUserRow {
+    id: Uuid,
+    phone: String,
+    name: Option<String>,
+    role: String,
+    is_admin: bool,
+    store_count: i64,
+    order_count: i64,
+    risk_total_orders: i64,
+    risk_delivered: i64,
+    risk_returned_rto: i64,
+    risk_buyer_cancelled: i64,
+    created_at: DateTime<Utc>,
+}
+
+impl AdminUserRow {
+    fn risk_inputs(&self) -> BuyerRiskInputs {
+        BuyerRiskInputs {
+            total_orders: self.risk_total_orders,
+            delivered: self.risk_delivered,
+            returned_rto: self.risk_returned_rto,
+            buyer_cancelled: self.risk_buyer_cancelled,
+        }
+    }
+}
+
+/// A user as the admin sees them (admin users remake): the
+/// identity fields with the phone MASKED. The account phone
+/// is the login credential itself — the platform's only
+/// authentication factor — so it stays masked in the list
+/// AND the detail (the stores/orders account-phone rule: no
+/// admin decision on this surface is executed BY phone,
+/// only by user id; the toggle below takes an id). Roles
+/// are DERIVED, never a single fiction: `is_admin` is the
+/// platform flag, `role` is the stored buyer/seller marker,
+/// and `store_count` says whether they sell — one user can
+/// be buyer, seller and admin at once.
+#[derive(Debug, Serialize)]
 pub struct AdminUser {
     pub id: Uuid,
-    pub phone: String,
+    pub phone_masked: String,
     pub name: Option<String>,
     pub role: String,
     pub is_admin: bool,
     pub store_count: i64,
+    pub order_count: i64,
+    /// The Wave 17 shield's level for this buyer (`low`,
+    /// `medium` or `high`), from the ONE domain verdict.
+    pub risk_level: String,
+    /// True when the shield forces a COD advance on every
+    /// order this buyer places, whatever its size.
+    pub requires_advance: bool,
     pub created_at: DateTime<Utc>,
 }
 
-/// A page of admin users plus the total count.
+impl AdminUser {
+    fn from_row(row: AdminUserRow) -> AdminUser {
+        let risk = assess_buyer_risk(row.risk_inputs());
+        AdminUser {
+            id: row.id,
+            phone_masked: mask_phone(&row.phone),
+            name: row.name,
+            role: row.role,
+            is_admin: row.is_admin,
+            store_count: row.store_count,
+            order_count: row.order_count,
+            risk_level: risk.level.as_str().to_string(),
+            requires_advance: risk.requires_advance,
+            created_at: row.created_at,
+        }
+    }
+}
+
+/// Whole-queue user counts for the admin list header (admin
+/// users remake): totals over ALL users, deliberately
+/// UNFILTERED — the summary describes the platform, not the
+/// page (the payout summary's rule). `total_users` is the
+/// metrics definition (a bare COUNT over users) and
+/// `new_today` reuses the metrics Dhaka-day expression, so
+/// this header and the overview can never disagree.
+#[derive(Debug, Serialize)]
+pub struct AdminUserSummary {
+    pub total_users: i64,
+    pub admins: i64,
+    pub store_owners: i64,
+    pub new_today: i64,
+    pub new_last_7d: i64,
+    /// Buyers the Wave 17 shield currently forces a COD
+    /// advance on — the grouped population verdict (see
+    /// [`buyer_risk_population`]).
+    pub risk_requires_advance: i64,
+}
+
+/// A page of admin users plus the total count and the
+/// whole-queue summary.
 #[derive(Debug, Serialize)]
 pub struct AdminUserList {
     pub items: Vec<AdminUser>,
     pub total: i64,
     pub page: i64,
     pub limit: i64,
+    pub summary: AdminUserSummary,
 }
 
-/// List users in registration order; `q` matches a phone substring
-/// (numbers are how people are found on this platform).
+/// The admin user projection shared by the list query and
+/// the detail read: one SELECT text, so a column added for
+/// one surface cannot be forgotten by the other (the stores
+/// rule). The risk inputs come from ONE lateral aggregate
+/// per row — set-based, never a per-row service call.
+const ADMIN_USER_PROJECTION: &str = "SELECT u.id, u.phone, u.name, u.role, u.is_admin, \
+    (SELECT COUNT(*) FROM stores s WHERE s.owner_user_id = u.id) AS store_count, \
+    (SELECT COUNT(*) FROM orders o WHERE o.buyer_user_id = u.id) AS order_count, \
+    COALESCE(r.total_orders, 0) AS risk_total_orders, \
+    COALESCE(r.delivered, 0) AS risk_delivered, \
+    COALESCE(r.returned_rto, 0) AS risk_returned_rto, \
+    COALESCE(r.buyer_cancelled, 0) AS risk_buyer_cancelled, \
+    u.created_at \
+    FROM users u \
+    LEFT JOIN LATERAL ( \
+      SELECT COUNT(DISTINCT o2.id)::bigint AS total_orders, \
+        (COUNT(*) FILTER (WHERE so.status = 'delivered'))::bigint AS delivered, \
+        (COUNT(*) FILTER (WHERE so.status = 'returned'))::bigint AS returned_rto, \
+        (COUNT(*) FILTER (WHERE o2.status = 'cancelled' AND so.status = 'cancelled'))::bigint \
+          AS buyer_cancelled \
+      FROM orders o2 \
+      LEFT JOIN sub_orders so ON so.order_id = o2.id \
+      WHERE o2.buyer_user_id = u.id \
+    ) r ON true";
+
+/// The user list's WHERE clause, shared verbatim by the
+/// count and the page query so the two can never drift.
+/// Binds, in order: role, is_admin, has_store, risk id set,
+/// phone-exact, id-prefix pattern, search-miss flag. The
+/// search group is an OR (the orders rule): a query is a
+/// phone in any typed form OR a user-id prefix; a query
+/// that is NEITHER sets the miss flag and matches nothing —
+/// never a substring scan (a phone substring is an oracle
+/// for enumerating accounts).
+const ADMIN_USER_FILTERS: &str = "($1::text IS NULL OR u.role = $1) \
+  AND ($2::bool IS NULL OR u.is_admin = $2) \
+  AND ($3::bool IS NULL OR EXISTS (SELECT 1 FROM stores fs WHERE fs.owner_user_id = u.id) = $3) \
+  AND ($4::uuid[] IS NULL OR u.id = ANY($4)) \
+  AND (($5::text IS NULL AND $6::text IS NULL) OR u.phone = $5 OR u.id::text ILIKE $6) \
+  AND NOT $7::bool";
+
+/// Every buyer's risk inputs in ONE grouped pass (admin
+/// users remake): the population behind the summary's
+/// `risk_requires_advance` count and the list's `risk`
+/// filter. Verdicts are computed in Rust by the domain fn.
+/// `COUNT(DISTINCT o.id)` is load-bearing: the sub-order
+/// join fans an order out to one row per seller slice.
+async fn buyer_risk_population(
+    pool: &PgPool,
+) -> Result<Vec<(Uuid, BuyerRiskInputs)>, ApiError> {
+    #[derive(FromRow)]
+    struct RiskPopulationRow {
+        user_id: Uuid,
+        total_orders: i64,
+        delivered: i64,
+        returned_rto: i64,
+        buyer_cancelled: i64,
+    }
+    let rows: Vec<RiskPopulationRow> = sqlx::query_as(
+        "SELECT o.buyer_user_id AS user_id, \
+           COUNT(DISTINCT o.id)::bigint AS total_orders, \
+           (COUNT(*) FILTER (WHERE so.status = 'delivered'))::bigint AS delivered, \
+           (COUNT(*) FILTER (WHERE so.status = 'returned'))::bigint AS returned_rto, \
+           (COUNT(*) FILTER (WHERE o.status = 'cancelled' AND so.status = 'cancelled'))::bigint \
+             AS buyer_cancelled \
+         FROM orders o \
+         LEFT JOIN sub_orders so ON so.order_id = o.id \
+         GROUP BY o.buyer_user_id",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("admin user risk population", e))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.user_id,
+                BuyerRiskInputs {
+                    total_orders: row.total_orders,
+                    delivered: row.delivered,
+                    returned_rto: row.returned_rto,
+                    buyer_cancelled: row.buyer_cancelled,
+                },
+            )
+        })
+        .collect())
+}
+
+/// The whole-queue summary (admin users remake): one FILTER
+/// -count query over users plus the grouped risk population.
+async fn user_summary(pool: &PgPool) -> Result<AdminUserSummary, ApiError> {
+    #[derive(FromRow)]
+    struct UserSummaryRow {
+        total_users: i64,
+        admins: i64,
+        store_owners: i64,
+        new_today: i64,
+        new_last_7d: i64,
+    }
+    let row: UserSummaryRow = sqlx::query_as(
+        "SELECT COUNT(*)::bigint AS total_users, \
+           (COUNT(*) FILTER (WHERE is_admin))::bigint AS admins, \
+           (COUNT(*) FILTER (WHERE EXISTS \
+             (SELECT 1 FROM stores s WHERE s.owner_user_id = users.id)))::bigint AS store_owners, \
+           (COUNT(*) FILTER (WHERE (created_at AT TIME ZONE 'Asia/Dhaka')::date \
+             = (now() AT TIME ZONE 'Asia/Dhaka')::date))::bigint AS new_today, \
+           (COUNT(*) FILTER (WHERE (created_at AT TIME ZONE 'Asia/Dhaka')::date \
+             >= (now() AT TIME ZONE 'Asia/Dhaka')::date - 6))::bigint AS new_last_7d \
+         FROM users",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("admin user summary", e))?;
+    let population = buyer_risk_population(pool).await?;
+    let risk_requires_advance = population
+        .iter()
+        .filter(|(_, inputs)| assess_buyer_risk(*inputs).requires_advance)
+        .count() as i64;
+    Ok(AdminUserSummary {
+        total_users: row.total_users,
+        admins: row.admins,
+        store_owners: row.store_owners,
+        new_today: row.new_today,
+        new_last_7d: row.new_last_7d,
+        risk_requires_advance,
+    })
+}
+
+/// The ORDER BY fragment for a user-list sort — a fixed
+/// string per variant (user input never reaches the SQL
+/// text), every arm ending in the `id` tiebreaker the
+/// deterministic-order rule requires.
+fn user_order_by(sort: UserSort) -> &'static str {
+    match sort {
+        UserSort::Newest => "ORDER BY u.created_at DESC, u.id DESC",
+        UserSort::Oldest => "ORDER BY u.created_at ASC, u.id ASC",
+    }
+}
+
+/// List users for the admin queue (admin users remake):
+/// `q` is phone-disciplined (the orders rule) — an exact
+/// phone in any typed form (local, canonical, Bengali
+/// digits) or a user-id prefix of at least 4 hex/dash
+/// characters; anything else matches NOTHING, and there is
+/// deliberately no name search (users have no name of their
+/// own — the only names on file are per-order delivery
+/// names, and searching those would leak order linkage).
+/// `role`, `is_admin`, `has_store` and `risk` filter
+/// exactly and are validated fail-closed (an unknown value
+/// is a 400, never a silently empty page); `sort` is
+/// validated by the domain.
+#[allow(clippy::too_many_arguments)]
 pub async fn list_users(
     pool: &PgPool,
     q: Option<&str>,
+    role: Option<&str>,
+    is_admin: Option<&str>,
+    has_store: Option<&str>,
+    risk: Option<&str>,
+    sort: Option<&str>,
     page: Option<i64>,
     limit: Option<i64>,
 ) -> Result<AdminUserList, ApiError> {
     let (page, limit) = clamp_pagination(page, limit);
     let offset = (page - 1) * limit;
-    let pattern: Option<String> = q
+    let role: Option<&str> = match role.map(str::trim) {
+        None | Some("") => None,
+        Some("buyer") => Some("buyer"),
+        Some("seller") => Some("seller"),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "role must be one of: buyer, seller",
+            ))
+        }
+    };
+    let is_admin: Option<bool> = match is_admin.map(str::trim) {
+        None | Some("") => None,
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "is_admin must be one of: true, false",
+            ))
+        }
+    };
+    let has_store: Option<bool> = match has_store.map(str::trim) {
+        None | Some("") => None,
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "has_store must be one of: true, false",
+            ))
+        }
+    };
+    let risk_ids: Option<Vec<Uuid>> = match risk.map(str::trim) {
+        None | Some("") => None,
+        Some("requires_advance") => {
+            let population = buyer_risk_population(pool).await?;
+            Some(
+                population
+                    .into_iter()
+                    .filter(|(_, inputs)| assess_buyer_risk(*inputs).requires_advance)
+                    .map(|(user_id, _)| user_id)
+                    .collect(),
+            )
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "risk must be one of: requires_advance",
+            ))
+        }
+    };
+    let sort = validate_user_list_sort(sort).map_err(ApiError::bad_request)?;
+
+    let q_trim: Option<String> = q
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| format!("%{s}%"));
+        .map(bn_to_en_digits);
+    let phone_exact: Option<String> =
+        q_trim.as_deref().and_then(normalize_bd_phone);
+    let id_prefix: Option<String> = q_trim.as_deref().and_then(|text| {
+        let lowered = text.to_lowercase();
+        if lowered.len() >= 4
+            && lowered
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == '-')
+        {
+            // Hex digits and dashes carry no LIKE wildcards,
+            // so the prefix pattern needs no escaping.
+            Some(format!("{lowered}%"))
+        } else {
+            None
+        }
+    });
+    let search_miss = q_trim.is_some() && phone_exact.is_none() && id_prefix.is_none();
 
-    let total: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE ($1::text IS NULL OR phone ILIKE $1)")
-            .bind(&pattern)
-            .fetch_one(pool)
-            .await
-            .map_err(|e| ApiError::internal("count admin users", e))?;
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM users u WHERE {ADMIN_USER_FILTERS}"
+    ))
+    .bind(role)
+    .bind(is_admin)
+    .bind(has_store)
+    .bind(&risk_ids)
+    .bind(&phone_exact)
+    .bind(&id_prefix)
+    .bind(search_miss)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("count admin users", e))?;
 
-    let items: Vec<AdminUser> = sqlx::query_as(
-        "SELECT u.id, u.phone, u.name, u.role, u.is_admin, \
-         (SELECT COUNT(*) FROM stores s WHERE s.owner_user_id = u.id) AS store_count, \
-         u.created_at \
-         FROM users u WHERE ($1::text IS NULL OR u.phone ILIKE $1) \
-         ORDER BY u.created_at ASC LIMIT $2 OFFSET $3",
-    )
-    .bind(&pattern)
+    let rows: Vec<AdminUserRow> = sqlx::query_as(&format!(
+        "{ADMIN_USER_PROJECTION} WHERE {ADMIN_USER_FILTERS} {} LIMIT $8 OFFSET $9",
+        user_order_by(sort)
+    ))
+    .bind(role)
+    .bind(is_admin)
+    .bind(has_store)
+    .bind(&risk_ids)
+    .bind(&phone_exact)
+    .bind(&id_prefix)
+    .bind(search_miss)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("list admin users", e))?;
 
+    let summary = user_summary(pool).await?;
+
     Ok(AdminUserList {
-        items,
+        items: rows.into_iter().map(AdminUser::from_row).collect(),
         total,
         page,
         limit,
+        summary,
     })
 }
 
-/// Set or clear another user's admin flag. The caller may NOT
-/// change their own flag (400): self-demotion could lock the
-/// platform out of its last admin, and self-promotion is moot
-/// (only admins can call this at all).
+/// The buyer's activity block on the admin user detail:
+/// order counts plus spend under the W27 GMV formula
+/// (goods − discount + delivery over sub-orders), split by
+/// all-non-cancelled and delivered-only. Money is read from
+/// the sub-order snapshots, never `orders.grand_total`
+/// (the metrics rule).
+#[derive(Debug, Serialize)]
+pub struct AdminUserActivity {
+    pub orders_total: i64,
+    pub orders_cancelled: i64,
+    pub sub_orders: i64,
+    pub spend_gmv_poisha: i64,
+    pub delivered_spend_poisha: i64,
+}
+
+/// The risk block on the admin user detail: the shield's
+/// inputs and verdict, read through THE aggregate
+/// (`crate::risk::buyer_risk_for_user`) — the same numbers
+/// checkout and the seller lookup see, so the three
+/// surfaces can never disagree about a buyer.
+#[derive(Debug, Serialize)]
+pub struct AdminUserRisk {
+    pub total_orders: i64,
+    pub delivered: i64,
+    pub returned_rto: i64,
+    pub buyer_cancelled: i64,
+    pub risk_level: String,
+    pub requires_advance: bool,
+    pub return_rate_bps: i64,
+}
+
+/// The user's API-key position (Wave 37): counts by the
+/// derived status (revoked wins over expired — the
+/// `api_keys` module's own derivation) plus the last use.
+/// Key material NEVER leaves: no hash, no prefix, no full
+/// key — the admin learns that keys exist, not what they
+/// are.
+#[derive(Debug, Serialize)]
+pub struct AdminUserApiKeys {
+    pub total: i64,
+    pub active: i64,
+    pub expired: i64,
+    pub revoked: i64,
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+/// The user's notification position: outbox rows addressed
+/// to them, total and still-unread.
+#[derive(Debug, Serialize)]
+pub struct AdminUserNotifications {
+    pub total: i64,
+    pub unread: i64,
+}
+
+/// The user's saved-address position: how many, and whether
+/// one is the default. The addresses THEMSELVES are not
+/// shown — they are delivery facts the user detail has no
+/// decision for (the orders detail shows the address of one
+/// order operationally; a person's address book is not an
+/// admin surface).
+#[derive(Debug, Serialize)]
+pub struct AdminUserAddresses {
+    pub count: i64,
+    pub has_default: bool,
+}
+
+/// The user's engagement counts: wishlist size, reviews
+/// written, questions asked and still unanswered.
+#[derive(Debug, Serialize)]
+pub struct AdminUserEngagement {
+    pub wishlist_count: i64,
+    pub reviews_count: i64,
+    pub questions_count: i64,
+    pub unanswered_questions: i64,
+}
+
+/// One of the user's OWNED stores on the admin user detail:
+/// the store detail's rollup shape PLUS the effective plan
+/// (the ADMIN_STORE_PROJECTION live-plan CASE).
+#[derive(Debug, Serialize, FromRow)]
+pub struct AdminUserStoreSummary {
+    pub store_id: Uuid,
+    pub store_slug: String,
+    pub store_name: String,
+    pub status: String,
+    pub tier: String,
+    /// The store's verification application status, or
+    /// `none` when it never applied.
+    pub verification_status: String,
+    pub plan: String,
+}
+
+/// One store the user is a MEMBER of (manager/staff, not
+/// the owner) on the admin user detail — the third leg of
+/// the derived-roles picture.
+#[derive(Debug, Serialize, FromRow)]
+pub struct AdminUserMembership {
+    pub store_id: Uuid,
+    pub store_slug: String,
+    pub store_name: String,
+    pub status: String,
+    pub role: String,
+}
+
+/// One user in full, for the admin who must understand an
+/// account (admin users remake): the queue row (flattened,
+/// phone still MASKED — see [`AdminUser`]) plus the activity
+/// and risk blocks, the canonical loyalty balance, the
+/// API-key / notification / address / engagement counts,
+/// the owned-store and membership rollups, and the audit
+/// entries that target this user — real since this remake
+/// made the admin-flag toggle write them (HI-81); before
+/// that, no admin action targeted a user and a history
+/// block would have been theatre (the orders rule).
+#[derive(Debug, Serialize)]
+pub struct AdminUserDetail {
+    #[serde(flatten)]
+    pub user: AdminUser,
+    pub activity: AdminUserActivity,
+    pub risk: AdminUserRisk,
+    pub loyalty: crate::loyalty::LoyaltyBalance,
+    pub api_keys: AdminUserApiKeys,
+    pub notifications: AdminUserNotifications,
+    pub addresses: AdminUserAddresses,
+    pub engagement: AdminUserEngagement,
+    pub stores_owned: Vec<AdminUserStoreSummary>,
+    pub memberships: Vec<AdminUserMembership>,
+    pub audit_entries: Vec<crate::audit::AdminAuditEntry>,
+}
+
+/// Read one user's admin detail. The user row is read first
+/// and 404s before any sub-read runs (the payout detail's
+/// order); every aggregate is a canonical reader or a
+/// set-based count — nothing is re-derived here.
+pub async fn get_admin_user_detail(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<AdminUserDetail, ApiError> {
+    let row: Option<AdminUserRow> = sqlx::query_as(&format!(
+        "{ADMIN_USER_PROJECTION} WHERE u.id = $1"
+    ))
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::internal("load admin user", e))?;
+    let row = row.ok_or_else(|| ApiError::not_found("user not found"))?;
+    let user = AdminUser::from_row(row);
+
+    #[derive(FromRow)]
+    struct UserActivityRow {
+        orders_total: i64,
+        orders_cancelled: i64,
+        sub_orders: i64,
+        spend_gmv_poisha: i64,
+        delivered_spend_poisha: i64,
+    }
+    let activity_row: UserActivityRow = sqlx::query_as(
+        "SELECT \
+           (SELECT COUNT(*) FROM orders WHERE buyer_user_id = $1)::bigint AS orders_total, \
+           (SELECT COUNT(*) FROM orders WHERE buyer_user_id = $1 AND status = 'cancelled')::bigint \
+             AS orders_cancelled, \
+           (SELECT COUNT(*) FROM sub_orders so JOIN orders o ON o.id = so.order_id \
+              WHERE o.buyer_user_id = $1)::bigint AS sub_orders, \
+           COALESCE((SELECT SUM(so.goods_subtotal_poisha - so.discount_poisha \
+             + so.delivery_charge_poisha)::bigint FROM sub_orders so \
+             JOIN orders o ON o.id = so.order_id \
+             WHERE o.buyer_user_id = $1 AND so.status <> 'cancelled'), 0) AS spend_gmv_poisha, \
+           COALESCE((SELECT SUM(so.goods_subtotal_poisha - so.discount_poisha \
+             + so.delivery_charge_poisha)::bigint FROM sub_orders so \
+             JOIN orders o ON o.id = so.order_id \
+             WHERE o.buyer_user_id = $1 AND so.status = 'delivered'), 0) \
+             AS delivered_spend_poisha",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("admin user activity", e))?;
+    let activity = AdminUserActivity {
+        orders_total: activity_row.orders_total,
+        orders_cancelled: activity_row.orders_cancelled,
+        sub_orders: activity_row.sub_orders,
+        spend_gmv_poisha: activity_row.spend_gmv_poisha,
+        delivered_spend_poisha: activity_row.delivered_spend_poisha,
+    };
+
+    let report = buyer_risk_for_user(pool, user_id).await?;
+    let risk = AdminUserRisk {
+        total_orders: report.inputs.total_orders,
+        delivered: report.inputs.delivered,
+        returned_rto: report.inputs.returned_rto,
+        buyer_cancelled: report.inputs.buyer_cancelled,
+        risk_level: report.risk.level.as_str().to_string(),
+        requires_advance: report.risk.requires_advance,
+        return_rate_bps: report.risk.return_rate_bps,
+    };
+
+    let loyalty = loyalty_balance(pool, user_id).await?;
+
+    #[derive(FromRow)]
+    struct UserApiKeysRow {
+        total: i64,
+        active: i64,
+        expired: i64,
+        revoked: i64,
+        last_used_at: Option<DateTime<Utc>>,
+    }
+    let api_keys_row: UserApiKeysRow = sqlx::query_as(
+        "SELECT COUNT(*)::bigint AS total, \
+           (COUNT(*) FILTER (WHERE revoked_at IS NULL \
+             AND (expires_at IS NULL OR expires_at > now())))::bigint AS active, \
+           (COUNT(*) FILTER (WHERE revoked_at IS NULL AND expires_at <= now()))::bigint AS expired, \
+           (COUNT(*) FILTER (WHERE revoked_at IS NOT NULL))::bigint AS revoked, \
+           MAX(last_used_at) AS last_used_at \
+         FROM api_keys WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("admin user api keys", e))?;
+    let api_keys = AdminUserApiKeys {
+        total: api_keys_row.total,
+        active: api_keys_row.active,
+        expired: api_keys_row.expired,
+        revoked: api_keys_row.revoked,
+        last_used_at: api_keys_row.last_used_at,
+    };
+
+    #[derive(FromRow)]
+    struct UserNotificationsRow {
+        total: i64,
+        unread: i64,
+    }
+    let notifications_row: UserNotificationsRow = sqlx::query_as(
+        "SELECT COUNT(*)::bigint AS total, \
+           (COUNT(*) FILTER (WHERE read_at IS NULL))::bigint AS unread \
+         FROM notifications WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("admin user notifications", e))?;
+    let notifications = AdminUserNotifications {
+        total: notifications_row.total,
+        unread: notifications_row.unread,
+    };
+
+    #[derive(FromRow)]
+    struct UserAddressesRow {
+        count: i64,
+        has_default: bool,
+    }
+    let addresses_row: UserAddressesRow = sqlx::query_as(
+        "SELECT COUNT(*)::bigint AS count, \
+           COALESCE(BOOL_OR(is_default), false) AS has_default \
+         FROM buyer_addresses WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("admin user addresses", e))?;
+    let addresses = AdminUserAddresses {
+        count: addresses_row.count,
+        has_default: addresses_row.has_default,
+    };
+
+    #[derive(FromRow)]
+    struct UserEngagementRow {
+        wishlist_count: i64,
+        reviews_count: i64,
+        questions_count: i64,
+        unanswered_questions: i64,
+    }
+    let engagement_row: UserEngagementRow = sqlx::query_as(
+        "SELECT \
+           (SELECT COUNT(*) FROM wishlist_items WHERE user_id = $1)::bigint AS wishlist_count, \
+           (SELECT COUNT(*) FROM reviews WHERE buyer_id = $1)::bigint AS reviews_count, \
+           (SELECT COUNT(*) FROM product_questions WHERE asker_user_id = $1)::bigint \
+             AS questions_count, \
+           (SELECT COUNT(*) FROM product_questions \
+             WHERE asker_user_id = $1 AND answered_at IS NULL)::bigint AS unanswered_questions",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("admin user engagement", e))?;
+    let engagement = AdminUserEngagement {
+        wishlist_count: engagement_row.wishlist_count,
+        reviews_count: engagement_row.reviews_count,
+        questions_count: engagement_row.questions_count,
+        unanswered_questions: engagement_row.unanswered_questions,
+    };
+
+    let stores_owned: Vec<AdminUserStoreSummary> = sqlx::query_as(
+        "SELECT s.id AS store_id, s.slug AS store_slug, s.name AS store_name, \
+         s.status, s.verified_tier AS tier, \
+         COALESCE(v.status, 'none') AS verification_status, \
+         CASE WHEN ss.status = 'active' AND ss.expires_at > now() \
+              THEN ss.plan ELSE 'free' END AS plan \
+         FROM stores s \
+         LEFT JOIN store_verifications v ON v.store_id = s.id \
+         LEFT JOIN store_subscriptions ss ON ss.store_id = s.id \
+         WHERE s.owner_user_id = $1 \
+         ORDER BY s.created_at ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("admin user stores", e))?;
+
+    let memberships: Vec<AdminUserMembership> = sqlx::query_as(
+        "SELECT s.id AS store_id, s.slug AS store_slug, s.name AS store_name, \
+         s.status, m.role \
+         FROM store_members m JOIN stores s ON s.id = m.store_id \
+         WHERE m.user_id = $1 \
+         ORDER BY s.created_at ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("admin user memberships", e))?;
+
+    let audit_entries =
+        list_audit_for_target(pool, "user", &user_id.to_string(), 20).await?;
+
+    Ok(AdminUserDetail {
+        user,
+        activity,
+        risk,
+        loyalty,
+        api_keys,
+        notifications,
+        addresses,
+        engagement,
+        stores_owned,
+        memberships,
+        audit_entries,
+    })
+}
+
+/// Set or clear another user's admin flag (admin users
+/// remake — the HI-81 fix). Canon (migration 0013): the
+/// FIRST admin is promoted by SQL only — no endpoint can
+/// create one — and admins may then toggle the flag on
+/// OTHER users through this endpoint. The caller may NOT
+/// change their own flag (400): self-demotion could lock
+/// the platform out of its last admin, and self-promotion
+/// is moot (only admins can call this at all).
+///
+/// Until this remake the write was a bare UPDATE: no audit
+/// row, no transaction — the ONLY consequential admin write
+/// with no `record_admin_action` (audit finding HI-81). It
+/// now runs in ONE transaction with its audit row (the Wave
+/// 28 rule). The transaction locks EVERY admin row, then
+/// the target row, FOR UPDATE — in id order — which
+/// serializes concurrent toggles, re-checks under the lock
+/// that the caller is still an admin (a caller demoted
+/// mid-flight loses), refuses a no-op (409), and backstops
+/// the last-admin rule (a demotion leaving zero admins is
+/// a 409; the self-check plus the caller re-check make it
+/// unreachable in the ordinary two-admin race, where the
+/// second caller now fails the re-check instead). The
+/// audit detail carries the flag's new value only — never
+/// the target's phone.
 pub async fn set_user_admin(
     pool: &PgPool,
     caller: &User,
@@ -3196,16 +3883,66 @@ pub async fn set_user_admin(
             "you cannot change your own admin flag",
         ));
     }
-    sqlx::query_as(
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin set user admin", e))?;
+
+    let admin_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM users WHERE is_admin ORDER BY id FOR UPDATE")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| ApiError::internal("lock admin rows", e))?;
+    if !admin_ids.contains(&caller.id) {
+        return Err(ApiError::forbidden("admin access required"));
+    }
+
+    let current: Option<bool> =
+        sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1 FOR UPDATE")
+            .bind(target_user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| ApiError::internal("lock target user", e))?;
+    let current = current.ok_or_else(|| ApiError::not_found("user not found"))?;
+    if current == is_admin {
+        return Err(ApiError::conflict(if is_admin {
+            "the user is already an admin"
+        } else {
+            "the user is not an admin"
+        }));
+    }
+    if !is_admin && admin_ids.len() <= 1 {
+        return Err(ApiError::conflict(
+            "the platform must keep at least one admin",
+        ));
+    }
+
+    let user: User = sqlx::query_as(
         "UPDATE users SET is_admin = $2 WHERE id = $1 \
          RETURNING id, phone, name, role, is_admin, created_at",
     )
     .bind(target_user_id)
     .bind(is_admin)
-    .fetch_optional(pool)
+    .fetch_one(&mut *tx)
     .await
-    .map_err(|e| ApiError::internal("set user admin flag", e))?
-    .ok_or_else(|| ApiError::not_found("user not found"))
+    .map_err(|e| ApiError::internal("set user admin flag", e))?;
+    record_admin_action(
+        &mut *tx,
+        caller.id,
+        if is_admin {
+            "user.set_admin"
+        } else {
+            "user.unset_admin"
+        },
+        "user",
+        Some(&target_user_id.to_string()),
+        Some(serde_json::json!({ "is_admin": is_admin })),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("commit set user admin", e))?;
+    Ok(user)
 }
 
 // ---------------------------------------------------------------------------
@@ -3618,7 +4355,24 @@ pub struct RestoreProductInput {
 
 #[derive(Deserialize)]
 pub struct AdminUsersQuery {
+    /// Search: exact phone (any typed form) or user-id
+    /// prefix (admin users remake — phone-discipline, see
+    /// `list_users`).
     pub q: Option<String>,
+    /// Role filter: `buyer` | `seller` (the stored marker);
+    /// an unknown value is a 400.
+    pub role: Option<String>,
+    /// Admin-flag filter: `true` | `false`; an unknown
+    /// value is a 400.
+    pub is_admin: Option<String>,
+    /// Store-ownership filter: `true` | `false`; an unknown
+    /// value is a 400.
+    pub has_store: Option<String>,
+    /// Risk filter: `requires_advance` (the shield's forced
+    /// population); an unknown value is a 400.
+    pub risk: Option<String>,
+    /// newest | oldest.
+    pub sort: Option<String>,
     pub page: Option<i64>,
     pub limit: Option<i64>,
 }
@@ -3929,8 +4683,29 @@ pub async fn list_users_handler(
     require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
     Ok(Json(
-        list_users(pool, query.q.as_deref(), query.page, query.limit).await?,
+        list_users(
+            pool,
+            query.q.as_deref(),
+            query.role.as_deref(),
+            query.is_admin.as_deref(),
+            query.has_store.as_deref(),
+            query.risk.as_deref(),
+            query.sort.as_deref(),
+            query.page,
+            query.limit,
+        )
+        .await?,
     ))
+}
+
+pub async fn get_user_detail_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<AdminUserDetail>, ApiError> {
+    require_admin(&state, &user).await?;
+    let pool = state.require_pool()?;
+    Ok(Json(get_admin_user_detail(pool, id).await?))
 }
 
 pub async fn set_user_admin_handler(

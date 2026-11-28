@@ -3810,6 +3810,32 @@ pub fn validate_shipment_list_sort(sort: Option<&str>) -> Result<ShipmentSort, &
     }
 }
 
+/// The admin user queue's sort orders (admin users remake).
+/// Registration order is the queue's only honest axis: a
+/// user has no name, price or rating to sort by, and sorting
+/// by a computed aggregate (spend, risk) would make the page
+/// order depend on a per-row lateral the queue deliberately
+/// keeps display-only. The API layer maps each variant to a
+/// fixed ORDER BY fragment — user input never reaches the
+/// SQL text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserSort {
+    Newest,
+    Oldest,
+}
+
+/// Validate an admin user-list `sort` parameter (admin users
+/// remake): absent means [`UserSort::Newest`]; an unknown
+/// value is an error naming the allowed set, in the style of
+/// [`validate_shipment_list_sort`].
+pub fn validate_user_list_sort(sort: Option<&str>) -> Result<UserSort, &'static str> {
+    match sort {
+        None | Some("newest") => Ok(UserSort::Newest),
+        Some("oldest") => Ok(UserSort::Oldest),
+        Some(_) => Err("sort must be one of: newest, oldest"),
+    }
+}
+
 /// May this user cast a helpful vote on a review (Wave 54
 /// extension)? Everyone except the review's AUTHOR: a
 /// vote is other buyers certifying the review helped
@@ -11888,6 +11914,24 @@ mod tests {
             Err("sort must be one of: newest, oldest, stale_first, cod_desc")
         );
         assert!(validate_shipment_list_sort(Some("Newest")).is_err());
+    }
+
+    #[test]
+    fn user_list_sort_validation() {
+        assert_eq!(validate_user_list_sort(None), Ok(UserSort::Newest));
+        assert_eq!(
+            validate_user_list_sort(Some("newest")),
+            Ok(UserSort::Newest)
+        );
+        assert_eq!(
+            validate_user_list_sort(Some("oldest")),
+            Ok(UserSort::Oldest)
+        );
+        assert_eq!(
+            validate_user_list_sort(Some("")),
+            Err("sort must be one of: newest, oldest")
+        );
+        assert!(validate_user_list_sort(Some("Newest")).is_err());
     }
 
     #[test]

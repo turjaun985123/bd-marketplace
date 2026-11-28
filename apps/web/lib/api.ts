@@ -4484,15 +4484,42 @@ export function isPayoutCoverage(err: unknown): err is ApiCallError & { details:
   );
 }
 
-/** A user in the admin list: store count added. */
+/**
+ * A user in the admin list (admin users remake). The phone
+ * is MASKED server-side and the full number never leaves
+ * the API on this surface: the account phone is the login
+ * credential itself, and no admin decision here is executed
+ * by phone (the flag toggle takes the user id). Roles are
+ * derived, never a single fiction: `is_admin` is the
+ * platform flag, `role` the stored buyer/seller marker,
+ * `store_count` whether they sell — one user can be all
+ * three at once.
+ */
 export interface AdminUser {
   id: string;
-  phone: string;
+  phone_masked: string;
   name: string | null;
+  /** buyer | seller (the stored marker) */
   role: string;
   is_admin: boolean;
   store_count: number;
+  order_count: number;
+  /** low | medium | high — the Wave 17 shield's level */
+  risk_level: string;
+  /** True when the shield forces a COD advance on this buyer. */
+  requires_advance: boolean;
   created_at: string;
+}
+
+/** Whole-queue user counts (never filter-shaped). */
+export interface AdminUserSummary {
+  total_users: number;
+  admins: number;
+  store_owners: number;
+  new_today: number;
+  new_last_7d: number;
+  /** Buyers the Wave 17 shield currently forces an advance on. */
+  risk_requires_advance: number;
 }
 
 export interface AdminUserList {
@@ -4500,6 +4527,111 @@ export interface AdminUserList {
   total: number;
   page: number;
   limit: number;
+  summary: AdminUserSummary;
+}
+
+/** Sort orders the admin user queue accepts. */
+export type AdminUserSort = "newest" | "oldest";
+
+/** The buyer's activity block on the admin user detail. */
+export interface AdminUserActivity {
+  orders_total: number;
+  orders_cancelled: number;
+  sub_orders: number;
+  /** W27 GMV over non-cancelled sub-orders, in poisha. */
+  spend_gmv_poisha: number;
+  /** W27 GMV over delivered sub-orders only, in poisha. */
+  delivered_spend_poisha: number;
+}
+
+/** The Wave 17 shield's inputs + verdict for one buyer. */
+export interface AdminUserRisk {
+  total_orders: number;
+  delivered: number;
+  returned_rto: number;
+  buyer_cancelled: number;
+  /** low | medium | high */
+  risk_level: string;
+  requires_advance: boolean;
+  return_rate_bps: number;
+}
+
+/** API-key counts by derived status — never key material. */
+export interface AdminUserApiKeys {
+  total: number;
+  active: number;
+  expired: number;
+  revoked: number;
+  last_used_at: string | null;
+}
+
+export interface AdminUserNotifications {
+  total: number;
+  unread: number;
+}
+
+export interface AdminUserAddresses {
+  count: number;
+  has_default: boolean;
+}
+
+export interface AdminUserEngagement {
+  wishlist_count: number;
+  reviews_count: number;
+  questions_count: number;
+  unanswered_questions: number;
+}
+
+/** One owned store on the admin user detail. */
+export interface AdminUserStoreSummary {
+  store_id: string;
+  store_slug: string;
+  store_name: string;
+  /** active | suspended */
+  status: string;
+  /** unverified | basic | verified */
+  tier: string;
+  verification_status: string;
+  /** Effective plan (free unless a subscription is live). */
+  plan: string;
+}
+
+/** One store the user is a member of (manager/staff). */
+export interface AdminUserMembership {
+  store_id: string;
+  store_slug: string;
+  store_name: string;
+  status: string;
+  /** manager | staff */
+  role: string;
+}
+
+/** GET /v1/admin/users/{id} — the queue row plus its blocks. */
+export interface AdminUserDetail extends AdminUser {
+  activity: AdminUserActivity;
+  risk: AdminUserRisk;
+  loyalty: {
+    available_points: number;
+    lifetime_earned: number;
+    lifetime_redeemed: number;
+  };
+  api_keys: AdminUserApiKeys;
+  notifications: AdminUserNotifications;
+  addresses: AdminUserAddresses;
+  engagement: AdminUserEngagement;
+  stores_owned: AdminUserStoreSummary[];
+  memberships: AdminUserMembership[];
+  audit_entries: AdminAuditEntry[];
+}
+
+/** Bangla label for the stored buyer/seller marker (display only). */
+export function userRoleLabel(role: string): string {
+  switch (role) {
+    case "seller":
+      return "বিক্রেতা — Seller";
+    default:
+      return "ক্রেতা — Buyer";
+  }
 }
 
 /** Effective platform settings (GET /v1/admin/settings): the values
@@ -5310,17 +5442,43 @@ export function markPayoutPaid(
   });
 }
 
-/** GET /v1/admin/users — every user, optional phone substring search. */
+/** GET /v1/admin/users — the user queue: phone-discipline
+ * search (exact phone in any typed form, or a user-id
+ * prefix — never a substring), role / admin-flag /
+ * store-ownership / risk filters, sort, pagination, and
+ * the whole-queue summary. */
 export function listAdminUsers(
   token: string,
-  params?: { q?: string; page?: number; limit?: number }
+  params?: {
+    q?: string;
+    role?: string;
+    is_admin?: string;
+    has_store?: string;
+    risk?: string;
+    sort?: AdminUserSort;
+    page?: number;
+    limit?: number;
+  }
 ): Promise<AdminUserList> {
   const search = new URLSearchParams();
   if (params?.q) search.set("q", params.q);
+  if (params?.role) search.set("role", params.role);
+  if (params?.is_admin) search.set("is_admin", params.is_admin);
+  if (params?.has_store) search.set("has_store", params.has_store);
+  if (params?.risk) search.set("risk", params.risk);
+  if (params?.sort) search.set("sort", params.sort);
   if (params?.page) search.set("page", String(params.page));
   if (params?.limit) search.set("limit", String(params.limit));
   const qs = search.toString();
   return call(`/v1/admin/users${qs ? `?${qs}` : ""}`, { token });
+}
+
+/** GET /v1/admin/users/{id} — one user in full. */
+export function getAdminUser(
+  token: string,
+  userId: string
+): Promise<AdminUserDetail> {
+  return call(`/v1/admin/users/${encodeURIComponent(userId)}`, { token });
 }
 
 /**

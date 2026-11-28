@@ -1565,7 +1565,9 @@ miss one that committed:
 | `verification.approve` / `verification.reject` | store id | the KYC decision (detail: the granted tier, resp. the reviewer note the seller reads; since the admin verifications remake also `document_present`, `no_document_override` and the decided `version`) |
 | `verification.view_full_nid` | store id | the audited full-NID reveal (detail: `{reason, nid_last4, status}` — the admin's stated reason; the full number is NEVER a detail value) |
 | `qna.hide` / `qna.unhide` | question id | the ADMIN Q&A moderation endpoints only — a seller hiding a question on their own product is not audited |
-| `return.refund_done` | return request id | marking an off-platform refund done |
+| `coupon.create` / `coupon.deactivate` / `coupon.reactivate` / `coupon.update_terms` | coupon id | the admin coupon mutations (since the admin coupons remake; deactivation details carry the required reason, terms edits the full before/after) |
+| `return.refund_done` | return request id | marking an off-platform refund done (detail: `{from, to, refund_reference, refund_poisha}` since the admin returns remake) |
+| `user.set_admin` / `user.unset_admin` | user id | the admin-flag toggle (detail: `{is_admin}` — the new value only, never the target's phone; transactional since the admin users remake, HI-81) |
 
 The read side identifies the acting admin by MASKED
 phone only. What is never logged: any secret value
@@ -1581,7 +1583,7 @@ are set by the API and (subset) by the Next.js config;
 anything deployed in front of them (a reverse proxy
 that strips or overrides headers) can silently undo
 them — verify with `curl -I` after deploying. The
-audit log covers the six admin action families above;
+audit log covers the eight admin action families above;
 seller-side and buyer-side actions are not in it (their
 own histories — stock adjustments, payment events —
 already exist from earlier waves).
@@ -4281,8 +4283,9 @@ Wave 10 (platform admin):
 | POST | `/v1/admin/payouts/{id}/approve` | Bearer, admin. `requested → approved`; illegal moves are a 409. Coverage, suspension and the KYC gate are re-checked inside the transition (see the remake note) |
 | POST | `/v1/admin/payouts/{id}/reject` | Bearer, admin. `requested → rejected` and `approved → rejected`; the JSON `note` (the reason) is REQUIRED — missing or blank is a 400. The seller sees it and is notified |
 | POST | `/v1/admin/payouts/{id}/mark-paid` | Bearer, admin. `approved → paid`; the JSON `payment_reference` is REQUIRED (4–128 printable ASCII) and is recorded on the payout and sent to the seller |
-| GET | `/v1/admin/users?q=&page=&limit=` | Bearer, admin. Every user with role, admin flag and store count; `q` matches a phone substring |
-| PATCH | `/v1/admin/users/{id}` | Bearer, admin. Set or clear ANOTHER user's `is_admin` (your own flag: 400) |
+| GET | `/v1/admin/users?q=&role=&is_admin=&has_store=&risk=&sort=&page=&limit=` | Bearer, admin. The user queue (admin users remake): MASKED phone, derived roles, order count and the Wave 17 risk verdict per row, plus a whole-queue summary (totals, admins, store owners, new today / last 7 days, the advance-forced population). `q` is phone-disciplined — an exact phone in any typed form (local / canonical / Bengali digits) or a user-id prefix; never a substring. Filters fail closed (400) |
+| GET | `/v1/admin/users/{id}` | Bearer, admin. One user in full: the queue row (phone still MASKED) plus activity (order counts, W27-formula spend), the risk block (the canonical aggregate's inputs + verdict), loyalty balance, API-key / notification / address / engagement counts, owned-store + membership rollups, and the audit entries targeting this user |
+| PATCH | `/v1/admin/users/{id}` | Bearer, admin. Set or clear ANOTHER user's `is_admin` (your own flag: 400; a no-op: 409). Transactional and audited since the admin users remake (`user.set_admin` / `user.unset_admin`, HI-81); the first admin remains SQL-only |
 | GET | `/v1/admin/settings` | Bearer, admin. The EFFECTIVE settings: `commission_bps`, `min_payout_poisha`, `platform_name` |
 | PUT | `/v1/admin/settings` | Bearer, admin. Store setting overrides (validated: commission 0–3000 bps, minimum payout 0–10,000,000 poisha) |
 
@@ -5065,6 +5068,109 @@ brings refund-done to the mark-paid canon:
   rejection); a seller notice on refund-done (the seller
   already had the receipt-time story; the money fact is
   the buyer's).
+
+**Admin users remake (2026-11-28, the tenth surface of
+the admin remake program; 18 analysis agents):** the
+users surface was a 109-line page over a two-route API
+whose list returned every user's FULL phone number — the
+one unmasked account phone left in the admin panel — with
+a substring search, no summary, no filters, no detail,
+and a flag toggle that wrote no audit row. The remake
+rebuilds the queue and the detail, and fixes the toggle:
+
+- **The account phone is masked in the list AND the
+  detail — the posture decision, argued from the
+  precedents.** The surfaces split three ways: operational
+  delivery PII is masked in lists and full in detail
+  (orders/returns/shipments — a per-order fact the seller
+  already holds); money-destination PII is full in exactly
+  one detail (payouts — the admin must SEND money to it);
+  identity documents are gated behind reason + audit
+  (verifications NID). The account phone fits none of the
+  reveal classes: it is the login credential itself — the
+  platform's only authentication factor, so its blast
+  radius is account takeover (SIM-swap / OTP phishing),
+  not a misdelivered parcel — and no decision on this
+  surface is executed BY phone (the toggle takes a user
+  id), the stores remake's own test. It therefore stays
+  masked everywhere on this surface, with no reveal
+  endpoint. (The PATCH response keeps the shared `User`
+  shape, as does `/v1/auth/me` — that is the platform-wide
+  self shape, not this surface's view.)
+- **Search is phone-disciplined (the orders rule).** The
+  pre-remake substring ILIKE was an enumeration oracle:
+  `q=1` matched nearly every account. Now `q` is an exact
+  phone in any typed form (`bn_to_en_digits` +
+  `normalize_bd_phone`: local, canonical, Bengali digits)
+  or a user-id prefix of ≥4 hex/dash characters; anything
+  else matches NOTHING. There is no name search: users
+  have no name of their own (`name` is NULL for every real
+  user — no profile endpoint exists), and the only names
+  on file are per-order delivery names, whose search
+  would leak order linkage.
+- **The Wave 17 shield is visible for the first time.**
+  Each list row carries the buyer's risk level and
+  `requires_advance`, computed in Rust by the ONE domain
+  verdict from a per-row lateral aggregate (the SQL never
+  embeds the policy); the whole-queue summary counts the
+  forced population from ONE grouped pass, the `risk`
+  filter lists exactly it, and the detail's risk block
+  reads through the canonical aggregate
+  (`buyer_risk_for_user`) — cross-pinned in tests against
+  the seller buyer-risk lookup over a real returns
+  fixture (2 delivered + 2 received returns = 50% →
+  forced, high; 2 + 1 → 3333 bps → not forced, medium).
+- **The detail composes canonical readers only:** order
+  counts and spend under the W27 GMV formula over
+  sub-order snapshots (never `orders.grand_total`), the
+  ONE loyalty balance fn, API-key counts by the derived
+  status (metadata only — key material never leaves),
+  notification/address/engagement counts, owned stores
+  with the effective-plan CASE, store memberships, and
+  the audit entries targeting the user — real only
+  because of the next bullet.
+- **HI-81 fixed: the flag toggle is transactional and
+  audited.** The brief for this surface assumed promotion
+  was "SQL-only"; the census corrected it — migration
+  0013's canon is that the FIRST admin is SQL-only and
+  admins then toggle OTHERS via the API (documented,
+  routed, and pinned by wave10 §8 since Wave 10). What
+  was actually wrong is that the toggle was the ONLY
+  consequential admin write with no audit row, no
+  transaction and no last-admin guard (audit finding
+  HI-81, High). It now locks every admin row plus the
+  target FOR UPDATE in one transaction, re-checks the
+  caller is still an admin under the lock, refuses a
+  no-op with a 409, backstops the last-admin rule, and
+  writes `user.set_admin` / `user.unset_admin` (detail
+  `{is_admin}`) in the same transaction. The self-toggle
+  stays the pinned 400.
+- **Roles are derived, never a single badge:** the flag
+  (`is_admin`), the stored marker (`role`), store
+  ownership (`store_count`) and memberships are shown as
+  separate legs — one user can be buyer, seller and admin
+  at once. Summary totals reuse the metrics definitions
+  (`total_users`, the Dhaka-day `new_today`) so this
+  header and the overview cannot disagree.
+- **Deliberately NOT built:** a user ban/suspend lever
+  (no such concept exists for users — stores have status,
+  users do not; whether admins need one is an OWNER
+  QUESTION, recorded here, not invented in code); a
+  full-phone reveal (see the posture bullet); name search
+  (a fiction — see above); address-book contents on the
+  detail (counts only — a person's saved addresses are
+  not an admin decision input); sorting by computed spend
+  or risk (the page order stays registration order —
+  newest/oldest with id tiebreakers — so it never depends
+  on a per-row aggregate); and any schema change (no
+  migration; 0083 remains free).
+- **Owner questions recorded:** (1) Do admins need a user
+  ban/suspend lever at all — and if so, what should it
+  block (login? checkout? selling?) and who rules on
+  reinstatement? (2) Is there any operational case for a
+  gated full-phone reveal (the verifications pattern:
+  reason + audit-before-release), or is masked-forever
+  the permanent posture?
 
 **Open decision — RTO refunds (NOT implemented; owner
 ruling required).** A buyer who paid a COD advance (or

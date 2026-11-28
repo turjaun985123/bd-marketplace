@@ -2136,7 +2136,10 @@ pub fn build_app(state: AppState) -> Router {
             post(admin::mark_payout_paid_handler),
         )
         .route("/v1/admin/users", get(admin::list_users_handler))
-        .route("/v1/admin/users/:id", patch(admin::set_user_admin_handler))
+        .route(
+            "/v1/admin/users/:id",
+            get(admin::get_user_detail_handler).patch(admin::set_user_admin_handler),
+        )
         .route(
             "/v1/admin/settings",
             get(admin::get_settings_handler).put(admin::update_settings_handler),

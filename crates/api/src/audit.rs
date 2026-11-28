@@ -80,6 +80,13 @@
 //!   coupon endpoints are audited; a seller's own coupon
 //!   management is routine self-management, not a
 //!   platform action (the `qna.hide` rule).
+//! - `user.set_admin`, `user.unset_admin` — target `user`,
+//!   detail `{is_admin}` (admin users remake): the admin-flag
+//!   toggle is the platform's most privileged write, and
+//!   until this remake it was the ONLY consequential admin
+//!   write with no audit row (audit finding HI-81). The
+//!   detail carries the flag's new value only — never the
+//!   target's phone.
 //!
 //! What is NEVER logged: secrets of any kind (passwords do not
 //! exist here, but JWT secrets, gateway credentials, OTP codes
