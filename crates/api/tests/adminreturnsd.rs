@@ -272,19 +272,6 @@ async fn approve_return(app: &Router, seller: &str, return_id: &str) {
     assert_eq!(status, StatusCode::OK, "approve return: {body}");
 }
 
-/// Seller rejects a return request (with a note).
-async fn reject_return(app: &Router, seller: &str, return_id: &str) {
-    let uri = format!("/v1/seller/return-requests/{return_id}/reject");
-    let (status, body) = call(
-        app,
-        Method::POST,
-        &uri,
-        Some(json!({ "note": "ক্ষতিগ্রস্ত পণ্য গ্রহণযোগ্য নয়" })),
-        Some(seller),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "reject return: {body}");
-}
 
 /// Seller marks a return received; returns the seller view
 /// (with the refund snapshot).

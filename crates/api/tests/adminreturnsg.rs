@@ -276,19 +276,6 @@ async fn approve_return(app: &Router, seller: &str, return_id: &str) {
     assert_eq!(status, StatusCode::OK, "approve return: {body}");
 }
 
-/// Seller rejects a return request (with a note).
-async fn reject_return(app: &Router, seller: &str, return_id: &str) {
-    let uri = format!("/v1/seller/return-requests/{return_id}/reject");
-    let (status, body) = call(
-        app,
-        Method::POST,
-        &uri,
-        Some(json!({ "note": "ক্ষতিগ্রস্ত পণ্য গ্রহণযোগ্য নয়" })),
-        Some(seller),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "reject return: {body}");
-}
 
 /// Seller marks a return received; returns the seller view
 /// (with the refund snapshot).
@@ -299,20 +286,6 @@ async fn receive_return(app: &Router, seller: &str, return_id: &str) -> Value {
     body
 }
 
-/// Buy one unit, deliver it, and open a return on it;
-/// returns (order id, sub-order id, return id).
-async fn buy_deliver_return(
-    app: &Router,
-    buyer: &str,
-    buyer_phone: &str,
-    seller: &str,
-    product_id: &str,
-) -> (String, String, String) {
-    let (order_id, sub_order_id) =
-        buy_and_deliver(app, buyer, buyer_phone, seller, product_id).await;
-    let return_id = make_return(app, buyer, &sub_order_id).await;
-    (order_id, sub_order_id, return_id)
-}
 
 /// Clean slate so the test is re-runnable against the same
 /// database (the admincoupons superset list — it MUST
@@ -358,18 +331,6 @@ async fn test_pool() -> Option<PgPool> {
     Some(pool)
 }
 
-/// The app most files use: SMS dev mode (OTP login) and
-/// courier dev mode (deliveries) on, NO payments config —
-/// an over-threshold COD checkout takes the Wave 17
-/// degraded path and proceeds as plain COD.
-fn dev_app(pool: &PgPool, secret: &str) -> Router {
-    let state = AppState::new(Some(pool.clone()), secret.to_string(), true)
-        .with_couriers_config(CouriersConfig {
-            dev_mode: true,
-            ..CouriersConfig::default()
-        });
-    build_app(state)
-}
 
 /// Drive one already-placed sub-order to delivered through
 /// the DEV courier (confirm, book, four polls).
@@ -408,17 +369,6 @@ async fn user_id(pool: &PgPool, phone_canonical: &str) -> String {
         .expect("user id")
 }
 
-/// The audit detail text of the refund-done row for a return.
-async fn refund_done_audit_detail(pool: &PgPool, return_id: &str) -> String {
-    sqlx::query_scalar(
-        "SELECT detail::text FROM admin_audit_log \
-         WHERE action = 'return.refund_done' AND target_id = $1",
-    )
-    .bind(return_id)
-    .fetch_one(pool)
-    .await
-    .expect("refund-done audit row")
-}
 
 /// How many `return_refund_done` notices a user has.
 async fn refund_done_notice_count(pool: &PgPool, user_id: &str) -> i64 {
