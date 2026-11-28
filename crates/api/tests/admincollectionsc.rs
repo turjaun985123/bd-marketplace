@@ -436,6 +436,18 @@ async fn admincollections_membership_visibility_and_cap() {
     //    accepted (the shared domain rule the store
     //    collections already obeyed).
     // ------------------------------------------------------------------
+    // The cap section needs 101 MORE products in this store,
+    // but the free plan caps a store at 50 products total
+    // (Wave 36) — put the store on pro (cap 500) by direct
+    // SQL, the same spirit as the admin promotion above.
+    sqlx::query(
+        "INSERT INTO store_subscriptions (store_id, plan, status, expires_at) \
+         VALUES ($1::uuid, 'pro', 'active', now() + interval '30 days')",
+    )
+    .bind(&store_id)
+    .execute(&pool)
+    .await
+    .expect("raise the store to the pro plan");
     let mut cap_ids: Vec<String> = Vec::new();
     for i in 0..101 {
         let pid = create_product(
