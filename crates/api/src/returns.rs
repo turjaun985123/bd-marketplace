@@ -1119,7 +1119,7 @@ pub async fn list_return_requests_for_admin(
     pool: &PgPool,
     status: Option<&str>,
     refund_status: Option<&str>,
-    store_id: Option<Uuid>,
+    store_id: Option<&str>,
     queue: Option<&str>,
     q: Option<&str>,
     sort: Option<&str>,
@@ -1142,6 +1142,12 @@ pub async fn list_return_requests_for_admin(
             )));
         }
     }
+    let store_id: Option<Uuid> = match store_id {
+        Some(raw) => Some(Uuid::parse_str(raw.trim()).map_err(|_| {
+            ApiError::bad_request(format!("store_id must be a store id (got '{raw}')"))
+        })?),
+        None => None,
+    };
     if let Some(queue) = queue {
         if !matches!(queue, "awaiting_decision" | "awaiting_refund") {
             return Err(ApiError::bad_request(format!(
@@ -1712,7 +1718,12 @@ pub struct AdminListReturnsQuery {
     pub limit: Option<i64>,
     pub status: Option<String>,
     pub refund_status: Option<String>,
-    pub store_id: Option<Uuid>,
+    /// A string, not a `Uuid`: a malformed value must
+    /// reach the handler's fail-closed validation and
+    /// return the JSON 400, not die in the query
+    /// extractor as a plain-text rejection (the other
+    /// admin lists' precedent).
+    pub store_id: Option<String>,
     /// awaiting_decision | awaiting_refund
     pub queue: Option<String>,
     pub q: Option<String>,
@@ -1731,7 +1742,7 @@ pub async fn list_admin_return_requests_handler(
             pool,
             query.status.as_deref(),
             query.refund_status.as_deref(),
-            query.store_id,
+            query.store_id.as_deref(),
             query.queue.as_deref(),
             query.q.as_deref(),
             query.sort.as_deref(),
