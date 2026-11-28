@@ -94,6 +94,24 @@
 //!   the whole story without a second lookup). The card's
 //!   code and its hash are NEVER detail values — the
 //!   target id and last4-free context only.
+//! - `banner.create` — target `banner`, detail `{title,
+//!   position, is_active, image_source, starts_at,
+//!   ends_at}` (the created row's identity snapshot),
+//!   `banner.update` — detail `{changed_keys}` (the
+//!   settings pattern: key NAMES only, never values),
+//!   `banner.delete` — detail `{title, link_url, position,
+//!   is_active, image_source, starts_at, ends_at,
+//!   banner_clicks_total}` (a full snapshot: the row is
+//!   gone afterwards, so this detail is the surviving
+//!   record — the category-delete rule), `banner.reorder`
+//!   — detail `{count}`, no target (the category-reorder
+//!   shape), `banner.image_upload` — detail
+//!   `{image_source, width, height}`, `banner.image_delete`
+//!   — detail `{image_source}` (admin banners remake:
+//!   before it, NO merch mutation wrote an audit row at
+//!   all — banners are the family's first members;
+//!   collections and flash sales still write none, a known
+//!   gap their own remakes own).
 //! - `user.set_admin`, `user.unset_admin` — target `user`,
 //!   detail `{is_admin}` (admin users remake): the admin-flag
 //!   toggle is the platform's most privileged write, and

@@ -2546,11 +2546,15 @@ pub fn build_app(state: AppState) -> Router {
         )
         .route(
             "/v1/admin/banners",
-            get(merch::list_banners_handler).post(merch::create_banner_handler),
+            get(merch::list_banners_handler)
+                .post(merch::create_banner_handler)
+                .put(merch::reorder_banners_handler),
         )
         .route(
             "/v1/admin/banners/:id",
-            patch(merch::update_banner_handler).delete(merch::delete_banner_handler),
+            get(merch::get_banner_handler)
+                .patch(merch::update_banner_handler)
+                .delete(merch::delete_banner_handler),
         )
         .route(
             "/v1/admin/banners/:id/image",

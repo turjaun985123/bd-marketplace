@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import AdminShell from "@/components/AdminShell";
 import { Badge, Button, EmptyState } from "@/components/ui";
 import { useAuth } from "@/hooks/useAuth";
@@ -31,7 +32,18 @@ import {
  * section. "Now" is one click, for the live sanity check.
  */
 export default function AdminHomePreviewPage() {
+  return (
+    <AdminShell>
+      <Suspense fallback={<p>লোড হচ্ছে…</p>}>
+        <HomePreview />
+      </Suspense>
+    </AdminShell>
+  );
+}
+
+function HomePreview() {
   const { token } = useAuth();
+  const searchParams = useSearchParams();
   const [at, setAt] = useState("");
   const [feed, setFeed] = useState<HomeFeed | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -57,10 +69,27 @@ export default function AdminHomePreviewPage() {
   );
 
   // The page opens on the live feed: the baseline every
-  // scheduled preview is compared against.
+  // scheduled preview is compared against — UNLESS an
+  // `?at=<iso>` deep link arrived (the admin banners page
+  // links here with a scheduled banner's start instant):
+  // then the picker is seeded with that instant and the
+  // preview runs as of it, so the link lands on the moment
+  // it promised. (Admin banners remake — the link existed
+  // since Wave 52 but the parameter was never read.)
+  const seededRef = useRef(false);
   useEffect(() => {
-    if (token) void runPreview(undefined, "এখন — now");
-  }, [token, runPreview]);
+    if (!token || seededRef.current) return;
+    seededRef.current = true;
+    const param = searchParams.get("at");
+    const parsed = param ? Date.parse(param) : Number.NaN;
+    if (param && !Number.isNaN(parsed)) {
+      const iso = new Date(parsed).toISOString();
+      setAt(isoToLocalInput(iso));
+      void runPreview(iso, formatDateTime(iso));
+    } else {
+      void runPreview(undefined, "এখন — now");
+    }
+  }, [token, runPreview, searchParams]);
 
   function onSubmit(event: React.FormEvent) {
     event.preventDefault();
@@ -73,7 +102,7 @@ export default function AdminHomePreviewPage() {
   }
 
   return (
-    <AdminShell>
+    <>
       <h1>হোম প্রিভিউ — Home preview</h1>
       <p>
         নির্দিষ্ট মুহূর্তে হোমপেজ দেখতে কেমন হবে — ব্যানার উইন্ডো ও
@@ -188,6 +217,6 @@ export default function AdminHomePreviewPage() {
           </ul>
         </section>
       )}
-    </AdminShell>
+    </>
   );
 }

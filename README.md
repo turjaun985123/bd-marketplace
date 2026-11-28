@@ -1569,6 +1569,7 @@ miss one that committed:
 | `return.refund_done` | return request id | marking an off-platform refund done (detail: `{from, to, refund_reference, refund_poisha}` since the admin returns remake) |
 | `user.set_admin` / `user.unset_admin` | user id | the admin-flag toggle (detail: `{is_admin}` — the new value only, never the target's phone; transactional since the admin users remake, HI-81) |
 | `gift_card.disable` / `gift_card.enable` / `gift_card.adjust` | gift card id | the admin gift-card mutations (since Wave 60; details completed by the admin gift cards remake: disable carries the required `{store_id, reason}`, enable preserves the outgoing `{previous_reason}`, adjust carries `{delta_poisha, balance_before_poisha, balance_after_poisha, note}`; the card's code and hash are never detail values) |
+| `banner.create` / `banner.update` / `banner.delete` / `banner.reorder` / `banner.image_upload` / `banner.image_delete` | banner id (reorder: —) | the admin banner mutations (since the admin banners remake; before it NO banner mutation was audited at all. Update carries `{changed_keys}`, delete the destroyed row's snapshot incl. `banner_clicks_total`, reorder `{count}`, image upload `{image_source, width, height}`) |
 
 The read side identifies the acting admin by MASKED
 phone only. What is never logged: any secret value
@@ -1584,7 +1585,7 @@ are set by the API and (subset) by the Next.js config;
 anything deployed in front of them (a reverse proxy
 that strips or overrides headers) can silently undo
 them — verify with `curl -I` after deploying. The
-audit log covers the nine admin action families above;
+audit log covers the ten admin action families above;
 seller-side and buyer-side actions are not in it (their
 own histories — stock adjustments, payment events —
 already exist from earlier waves).
@@ -3829,11 +3830,12 @@ and flash badges, and a price block that shows the sale
 price with the base struck through and a −% badge.
 
 **Merchandising data (migrations 0044–0047):**
-`home_banners` — title, subtitle, link, ONE image source
-(an upload through the Wave 51 pipeline under a
-`site/banners/` storage prefix, or a hotlink; exactly
-one, like product images), position, an optional
-visibility window, an active flag. `collections` +
+`home_banners` — title, subtitle, link, AT MOST ONE
+image source (an upload through the Wave 51 pipeline
+under a `site/banners/` storage prefix, or a hotlink —
+the CHECK forbids both at once, and both may be null: a
+text-only banner is a legitimate slot), position, an
+optional visibility window, an active flag. `collections` +
 `collection_products` — curated sets whose membership
 rows carry the display position (cascade on both
 sides). `flash_sales` + `flash_sale_items` — a sale
@@ -3981,9 +3983,13 @@ PATCH endpoints: provided fields override, absent fields
 keep their stored values, and the merged row is
 re-validated whole (a patch moving only `ends_at` still
 cannot invert the window). Text fields clear by sending
-an empty string (validation normalises blank to NULL);
-a stored window bound cannot be cleared back to NULL
-through the patch. The image source has its own rule:
+an empty string (validation normalises blank to NULL).
+A stored window bound originally could NOT be cleared
+back to NULL through the patch (`Option<DateTime>`
+cannot express "present but null", and the shipped UI's
+null was silently ignored with a 200); since the admin
+banners remake the bounds are tri-state — absent keeps,
+an explicit null CLEARS, a value sets. The image source has its own rule:
 uploading replaces a hotlink and setting a hotlink
 deletes the stored upload, so the one-image-source rule
 holds from every direction. The engagement beacon is
@@ -8324,3 +8330,97 @@ defect removed.
   worse than none. The gift-card PURCHASE flow still
   does not exist — issuance remains promotional/manual
   and redemption seller-funded, as Wave 60 settled.
+
+**Admin banners remake (2026-11-29, the twelfth surface
+of the admin remake program; 18 analysis agents):** Wave
+52 shipped banners with full-looking CRUD that had never
+been audited, and the census found the surface's worst
+defect OUTSIDE the surface itself.
+
+- **The reaper was eating live banner images (the
+  headline).** The Wave 51 orphan-media reaper lists
+  every object in the store and deletes whatever its
+  known-keys census does not name — and the census never
+  queried `home_banners`. Every worker cycle (10 s by
+  default) deleted the objects of banners whose rows
+  still pointed at them: the hero carousel's uploaded
+  images vanished while the banners stayed live with
+  dangling URLs. The census now names banner objects
+  (a regression test pins a live banner image surviving
+  a reap while a truly orphaned one is collected). Any
+  deployment that ran the worker has already lost its
+  uploaded banner images; the rows and hotlinks were
+  never touched.
+- **Audit: banners had NONE.** All five mutations
+  discarded the admin identity; no `banner.*` family
+  existed. Now the tenth audit family: create / update
+  (detail `{changed_keys}`) / delete (the destroyed
+  row's snapshot, its click count included) / reorder
+  (`{count}`, no single target) / image_upload /
+  image_delete — each in the mutation's own transaction.
+  All banner mutations also gained the locks the surface
+  never had, and update follows the mutation canon: a
+  patch whose merged result equals the stored row is a
+  409 that writes nothing.
+- **Window bounds can be cleared now.** PATCH bounds
+  were `Option<DateTime>` — "present but null" was
+  inexpressible, so a bound set by mistake could never
+  be removed short of deleting the banner, and the
+  shipped web UI already sent null to clear and was
+  silently ignored with a 200. The bounds are tri-state
+  (absent keeps, explicit null clears, a value sets);
+  text fields keep the older empty-string convention.
+- **Ordering.** There was no reorder endpoint (bulk
+  order meant N PATCHes) and the list/feed ordering had
+  no final tiebreaker — ties are the default (position
+  defaults to 0, `created_at` is transaction time).
+  `PUT /v1/admin/banners` restamps the whole carousel
+  `0..n` against an exact id set, and every banner
+  ordering now ends in `id ASC`.
+- **Link + hotlink validation.** The shared link
+  validator (also used by storefront sections) was
+  case-sensitive on the scheme, accepted host-less
+  absolute URLs and userinfo, and let `/\host` smuggle
+  a protocol-relative shape past the slash check
+  (browsers read `\` as `/`). All four holes are closed
+  in the domain validator. The hotlink — shape-only
+  before, fetched by visitors' browsers, never by the
+  server — gained its own stricter validator: no
+  userinfo, no localhost names, no loopback / private /
+  link-local literal IPs. A hotlinked banner on an
+  internal address is still possible via a public DNS
+  name resolving privately; that residual is documented
+  rather than chased (the fetch is the browser's).
+- **List + lifecycle.** The list is rebuilt to the list
+  canon (envelope + whole-queue summary, fail-closed
+  status filter, LIKE-escaped search over
+  title/subtitle/link, domain-validated sorts). The
+  lifecycle (live / scheduled / expired / inactive) is
+  derived server-side by the same half-open rule the
+  home feed applies — the census verified the feed's
+  SQL predicate and the domain predicate already agree,
+  so no second rule was introduced — and the summary
+  states the feed's 10-banner cap honestly as
+  `in_feed` / `overflow`: a banner can be live and
+  still not carried. The detail composes the row, its
+  audit history and RAW click counts (bots and repeats
+  included; no impressions exist, so no CTR is shown).
+  No migration: the schema needed nothing.
+- **Also fixed on the way:** re-upload deleted the old
+  objects before storing the new set (a store failure
+  left the row pointing at deleted objects) — the new
+  set is stored first and only stale keys are deleted;
+  and the home-preview page now reads the `?at=` deep
+  link the banners page has always sent (it landed on
+  "now" before — the preview surface's own remake is
+  still queued; this is the minimal cross-surface fix).
+- **Deliberately NOT done.** Banner delete stays a hard
+  delete (platform-owned ephemeral copy; the
+  category-delete precedent) — it is now audited with a
+  snapshot, and deactivate is the reversible path the UI
+  offers first. Click counts stay attached to the
+  append-only events, not the row, so a deleted banner's
+  clicks keep counting in platform totals. Collections
+  and flash sales share merch.rs and were censused with
+  the same audit/lock gaps — they are NOT fixed here;
+  their own remakes are next in the queue.

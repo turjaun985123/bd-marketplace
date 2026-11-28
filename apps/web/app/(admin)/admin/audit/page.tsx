@@ -30,6 +30,12 @@ const ACTION_OPTIONS = [
   "gift_card.disable",
   "gift_card.enable",
   "gift_card.adjust",
+  "banner.create",
+  "banner.update",
+  "banner.delete",
+  "banner.reorder",
+  "banner.image_upload",
+  "banner.image_delete",
   "user.set_admin",
   "user.unset_admin",
 ];

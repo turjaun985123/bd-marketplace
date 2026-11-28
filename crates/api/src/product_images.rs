@@ -1425,9 +1425,14 @@ pub struct MediaReapReport {
 
 /// Collect every object key the DATABASE accounts for:
 /// product images (rows carry their base key + width),
-/// review photos (deterministic per-review base), and
-/// branding objects whose store URL points at this
-/// deployment's own media base (an S3 deployment's
+/// review photos (deterministic per-review base), home
+/// banner uploads (rows carry their base key + width —
+/// added by the admin banners remake: without this arm the
+/// reaper, which lists EVERY object in the store, treated
+/// live banner images as orphans and deleted them on the
+/// next worker cycle while their rows still pointed at
+/// them), and branding objects whose store URL points at
+/// this deployment's own media base (an S3 deployment's
 /// branding URLs name the endpoint — those bases are
 /// added too when they parse back to a `stores/` key).
 async fn known_media_keys(pool: &PgPool) -> Result<std::collections::HashSet<String>, ApiError> {
@@ -1439,6 +1444,15 @@ async fn known_media_keys(pool: &PgPool) -> Result<std::collections::HashSet<Str
     .await
     .map_err(|e| ApiError::internal("list image keys for reaper", e))?;
     for (base_key, width) in &images {
+        known.extend(media::all_object_keys(base_key, *width));
+    }
+    let banner_images: Vec<(String, Option<i32>)> = sqlx::query_as(
+        "SELECT storage_key, width FROM home_banners WHERE storage_key IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("list banner keys for reaper", e))?;
+    for (base_key, width) in &banner_images {
         known.extend(media::all_object_keys(base_key, *width));
     }
     let reviews: Vec<(Uuid, Option<i32>)> = sqlx::query_as(

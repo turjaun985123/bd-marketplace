@@ -7546,14 +7546,85 @@ export interface HomeBanner {
   updated_at: string;
 }
 
-export interface BannerList {
-  items: HomeBanner[];
+/**
+ * One banner as the ADMIN surface serves it (admin banners
+ * remake): the shared HomeBanner facts plus the
+ * server-derived lifecycle, the image-source kind, and the
+ * stored hotlink (the editor shows and clears it; the
+ * public feed shape never carries it).
+ */
+export interface AdminBanner extends HomeBanner {
+  /** live | scheduled | expired | inactive. */
+  status: string;
+  /** upload | external | none. */
+  image_source: string;
+  external_image_url: string | null;
+}
+
+/** Human label for an admin banner's lifecycle status. */
+export function bannerStatusLabel(status: string): string {
+  switch (status) {
+    case "live":
+      return "এখন লাইভ — Live now";
+    case "scheduled":
+      return "সময়সূচিতে — Scheduled";
+    case "expired":
+      return "মেয়াদ শেষ — Expired";
+    case "inactive":
+      return "বন্ধ — Inactive";
+    default:
+      return status;
+  }
+}
+
+/**
+ * The whole-queue banner summary: the four lifecycle
+ * buckets partition the queue, as does the image split;
+ * ending_within_* are live-subsets; in_feed/overflow state
+ * the home feed's 10-banner cap honestly.
+ */
+export interface AdminBannerSummary {
+  total: number;
+  live: number;
+  scheduled: number;
+  expired: number;
+  inactive: number;
+  with_upload: number;
+  with_external_image: number;
+  text_only: number;
+  ending_within_24h: number;
+  ending_within_7d: number;
+  in_feed: number;
+  overflow: number;
+}
+
+export interface AdminBannerList {
+  items: AdminBanner[];
   total: number;
   page: number;
   limit: number;
+  summary: AdminBannerSummary;
 }
 
-/** The banner write payload (create: title required; update: all optional). */
+/**
+ * One banner's admin detail: the list row plus its audit
+ * history and raw click-event counts (the public beacon's
+ * counts — bots and repeats included; no impressions
+ * exist, so there is no CTR).
+ */
+export interface AdminBannerDetail extends AdminBanner {
+  clicks_total: number;
+  clicks_today: number;
+  audit_entries: AdminAuditEntry[];
+}
+
+/**
+ * The banner write payload (create: title required;
+ * update: all optional). On update, a text field clears by
+ * sending an empty string, and a window bound clears by
+ * sending an explicit null (absent = keep the stored
+ * bound).
+ */
 export interface BannerInput {
   title?: string;
   subtitle?: string | null;
@@ -7565,16 +7636,45 @@ export interface BannerInput {
   is_active?: boolean;
 }
 
-/** GET /v1/admin/banners — every banner, carousel order. */
+/** GET /v1/admin/banners — the admin queue (filters + whole-queue summary). */
 export function listAdminBanners(
   token: string,
-  params?: { page?: number; limit?: number }
-): Promise<BannerList> {
+  params?: {
+    page?: number;
+    limit?: number;
+    status?: string;
+    q?: string;
+    sort?: string;
+  }
+): Promise<AdminBannerList> {
   const search = new URLSearchParams();
   if (params?.page) search.set("page", String(params.page));
   if (params?.limit) search.set("limit", String(params.limit));
+  if (params?.status) search.set("status", params.status);
+  if (params?.q) search.set("q", params.q);
+  if (params?.sort) search.set("sort", params.sort);
   const qs = search.toString();
   return call(`/v1/admin/banners${qs ? `?${qs}` : ""}`, { token });
+}
+
+/** GET /v1/admin/banners/:id — detail with audit history + click counts. */
+export function getAdminBanner(
+  token: string,
+  id: string
+): Promise<AdminBannerDetail> {
+  return call(`/v1/admin/banners/${encodeURIComponent(id)}`, { token });
+}
+
+/**
+ * PUT /v1/admin/banners — reorder the whole carousel: the
+ * ids name every banner exactly once, in the new order;
+ * positions are restamped 0..n server-side.
+ */
+export function reorderAdminBanners(
+  token: string,
+  ids: string[]
+): Promise<{ reordered: boolean; count: number }> {
+  return call("/v1/admin/banners", { method: "PUT", token, body: { ids } });
 }
 
 /** POST /v1/admin/banners. */

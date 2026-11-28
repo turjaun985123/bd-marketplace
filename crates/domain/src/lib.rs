@@ -6509,8 +6509,13 @@ pub fn validate_merch_subtitle(
 /// Validate a home banner's link. A banner links either to a
 /// page of this site — a site-relative path beginning with a
 /// single `/` (`//` would be a protocol-relative URL pointing
-/// off-site, and is refused) — or to an absolute `http://` /
-/// `https://` URL (a partner campaign). Anything else
+/// off-site, and is refused — and so is a backslash anywhere,
+/// since URL parsing treats `\` as `/` and `/\host` would
+/// smuggle the same shape past the rule) — or to an absolute
+/// `http://` / `https://` URL (a partner campaign; the scheme
+/// test is case-insensitive, the authority must name a host,
+/// and userinfo is refused because the value is published
+/// verbatim to anonymous visitors). Anything else
 /// (`javascript:`, a bare host, an empty string) is refused:
 /// the carousel renders the value straight into an anchor, so
 /// the scheme whitelist is the whole defence. Returns the
@@ -6526,13 +6531,38 @@ pub fn validate_banner_link(link: &str) -> Result<String, &'static str> {
     if trimmed.chars().any(char::is_control) || trimmed.contains(char::is_whitespace) {
         return Err("the link must not contain spaces or control characters");
     }
+    // A backslash anywhere is refused: WHATWG URL parsing
+    // treats `\` as `/` for special schemes, so `/\host`
+    // would smuggle in the protocol-relative shape the
+    // `//` rule below exists to refuse.
+    if trimmed.contains('\\') {
+        return Err("the link must not contain backslashes");
+    }
     if let Some(rest) = trimmed.strip_prefix('/') {
         if rest.starts_with('/') {
             return Err("the link must be a site path or an http(s) URL");
         }
         return Ok(trimmed.to_string());
     }
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+    // Absolute URL: the scheme test is case-insensitive
+    // (the external-image rule's shape — an admin pasting
+    // `HTTPS://…` means the same link), and the authority
+    // must name a real host carrying no userinfo. The
+    // value is served verbatim to anonymous visitors, so
+    // an embedded credential would be publicly disclosed,
+    // and userinfo is a classic host-spoofing shape.
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"));
+    if let Some(rest) = rest {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return Err("the link must name a host");
+        }
+        if authority.contains('@') {
+            return Err("the link must not contain user information");
+        }
         return Ok(trimmed.to_string());
     }
     Err("the link must be a site path (starting with /) or an http(s) URL")
@@ -6566,6 +6596,114 @@ pub fn banner_is_visible(
         }
     }
     true
+}
+
+/// Validate a home banner's EXTERNAL image URL (admin
+/// banners remake): the shared [`validate_external_image_url`]
+/// shape rules, plus the banner-only host rules. A banner is
+/// platform-curated and published to every home visitor's
+/// browser, so — unlike a seller hotlink, where a localhost
+/// address is a legitimate dev/MinIO shape — a banner hotlink
+/// must not carry userinfo (published verbatim = disclosed),
+/// must not name `localhost` / a `*.localhost` / `*.local`
+/// host, and must not name a literal loopback / private /
+/// link-local IP (the [`is_blocked_fetch_ip`] set): a
+/// visitor's browser would otherwise be sent fetching
+/// addresses on the visitor's own network from the
+/// platform's most public surface. The upload path is the
+/// first-class alternative for local imagery. Hostnames that
+/// merely RESOLVE to such addresses are out of reach of a
+/// shape rule (no fetch happens server-side for a hotlink);
+/// that residual is documented, not hidden.
+pub fn validate_banner_external_image_url(url: &str) -> Result<String, String> {
+    let trimmed = validate_external_image_url(url)?;
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("the image URL must not contain user information".to_string());
+    }
+    // The host: an IPv6 literal keeps its brackets through
+    // the port split, so unwrap them first.
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return Err(
+            "a banner image URL must not name a local host — upload the image instead"
+                .to_string(),
+        );
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() && is_blocked_fetch_ip(host) {
+        return Err(
+            "a banner image URL must not name a private or loopback address — \
+             upload the image instead"
+                .to_string(),
+        );
+    }
+    Ok(trimmed)
+}
+
+/// The admin lifecycle of a home banner at `now` (unix
+/// seconds): exactly one of `"inactive"`, `"expired"`,
+/// `"scheduled"`, `"live"` (admin banners remake). The
+/// active flag dominates — an off banner is inactive
+/// whatever its window says. Of the rest, expiry is tested
+/// before scheduling: the two can never both hold for a
+/// stored row (the window rule forces starts < ends), and
+/// the order keeps the answer defined if one ever did.
+/// `"live"` is exactly [`banner_is_visible`]; the other
+/// three are the three distinct reasons it can be false.
+pub fn banner_lifecycle(
+    is_active: bool,
+    starts_at_unix: Option<i64>,
+    ends_at_unix: Option<i64>,
+    now_unix: i64,
+) -> &'static str {
+    if !is_active {
+        return "inactive";
+    }
+    if let Some(ends) = ends_at_unix {
+        if now_unix >= ends {
+            return "expired";
+        }
+    }
+    if let Some(starts) = starts_at_unix {
+        if now_unix < starts {
+            return "scheduled";
+        }
+    }
+    "live"
+}
+
+/// The admin banner queue's sort orders (admin banners
+/// remake). `Carousel` is the pre-remake behaviour — the
+/// order visitors see — and the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerSort {
+    Carousel,
+    Newest,
+    Oldest,
+    EndingSoon,
+}
+
+/// Validate an admin banner-list `sort` parameter (admin
+/// banners remake): absent means [`BannerSort::Carousel`];
+/// an unknown value is an error naming the allowed set, in
+/// the style of [`validate_coupon_list_sort`].
+pub fn validate_banner_list_sort(sort: Option<&str>) -> Result<BannerSort, &'static str> {
+    match sort {
+        None | Some("carousel") => Ok(BannerSort::Carousel),
+        Some("newest") => Ok(BannerSort::Newest),
+        Some("oldest") => Ok(BannerSort::Oldest),
+        Some("ending_soon") => Ok(BannerSort::EndingSoon),
+        Some(_) => Err("sort must be one of: carousel, newest, oldest, ending_soon"),
+    }
 }
 
 /// Validate an optional merchandising window (a banner's):
@@ -14821,6 +14959,108 @@ mod tests {
         assert!(!banner_is_visible(true, None, Some(2_000), 2_000));
         // The flag beats the window.
         assert!(!banner_is_visible(false, Some(0), Some(9_999), 1_000));
+    }
+
+    #[test]
+    fn banner_link_rules_tightened() {
+        // The admin banners remake's additions: the
+        // backslash smuggle of the protocol-relative shape,
+        // host-less absolute URLs, and userinfo are refused;
+        // an uppercase scheme means the same link and is
+        // accepted (the stored value is the admin's own).
+        assert!(validate_banner_link("/\\evil.example.com").is_err());
+        assert!(validate_banner_link("/a\\b").is_err());
+        assert!(validate_banner_link("https://").is_err());
+        assert!(validate_banner_link("https:///path").is_err());
+        assert!(validate_banner_link("https://user:pass@example.com/").is_err());
+        assert!(validate_banner_link("https://trusted.example@evil.example/").is_err());
+        assert_eq!(
+            validate_banner_link("HTTPS://example.com/Sale").unwrap(),
+            "HTTPS://example.com/Sale"
+        );
+        // The pre-remake acceptances stand.
+        assert!(validate_banner_link("/collections/eid").is_ok());
+        assert!(validate_banner_link("http://example.com").is_ok());
+    }
+
+    #[test]
+    fn banner_external_image_url_rules() {
+        // Public hosts pass, as do public literal IPs.
+        assert!(validate_banner_external_image_url("https://cdn.example.com/a.png").is_ok());
+        assert!(validate_banner_external_image_url("https://203.0.113.10/a.png").is_err());
+        assert!(validate_banner_external_image_url("https://8.8.8.8/a.png").is_ok());
+        // Local hostnames and local addresses are refused
+        // for banners (the shared seller rule still allows
+        // them — the banner wrapper is the only caller of
+        // the stricter rule).
+        assert!(validate_banner_external_image_url("http://localhost:9000/a.png").is_err());
+        assert!(validate_banner_external_image_url("http://minio.localhost/a.png").is_err());
+        assert!(validate_banner_external_image_url("http://files.local/a.png").is_err());
+        assert!(validate_banner_external_image_url("http://127.0.0.1/a.png").is_err());
+        assert!(validate_banner_external_image_url("http://192.168.1.5/a.png").is_err());
+        assert!(validate_banner_external_image_url("http://169.254.169.254/a.png").is_err());
+        assert!(validate_banner_external_image_url("http://[::1]/a.png").is_err());
+        assert!(validate_banner_external_image_url("https://user:pass@cdn.example.com/a.png").is_err());
+        // The shared rule's refusals are inherited.
+        assert!(validate_banner_external_image_url("ftp://cdn.example.com/a.png").is_err());
+        assert!(validate_external_image_url("http://localhost:9000/a.png").is_ok());
+    }
+
+    #[test]
+    fn banner_lifecycle_states() {
+        // Inactive dominates any window.
+        assert_eq!(banner_lifecycle(false, None, None, 1_000), "inactive");
+        assert_eq!(
+            banner_lifecycle(false, Some(0), Some(9_999), 1_000),
+            "inactive"
+        );
+        // Live is exactly banner_is_visible.
+        assert_eq!(banner_lifecycle(true, None, None, 1_000), "live");
+        assert_eq!(
+            banner_lifecycle(true, Some(2_000), Some(3_000), 2_000),
+            "live"
+        );
+        assert_eq!(
+            banner_lifecycle(true, Some(2_000), Some(3_000), 2_999),
+            "live"
+        );
+        // Scheduled before the start; expired AT the end
+        // (the half-open rule — the coupon status rule,
+        // which stays live at its end instant, must not be
+        // copied here).
+        assert_eq!(
+            banner_lifecycle(true, Some(2_000), Some(3_000), 1_999),
+            "scheduled"
+        );
+        assert_eq!(
+            banner_lifecycle(true, Some(2_000), Some(3_000), 3_000),
+            "expired"
+        );
+        assert_eq!(banner_lifecycle(true, None, Some(2_000), 2_000), "expired");
+        assert_eq!(banner_lifecycle(true, Some(2_000), None, 1_000), "scheduled");
+    }
+
+    #[test]
+    fn banner_list_sort_validation() {
+        assert_eq!(validate_banner_list_sort(None), Ok(BannerSort::Carousel));
+        assert_eq!(
+            validate_banner_list_sort(Some("carousel")),
+            Ok(BannerSort::Carousel)
+        );
+        assert_eq!(
+            validate_banner_list_sort(Some("newest")),
+            Ok(BannerSort::Newest)
+        );
+        assert_eq!(
+            validate_banner_list_sort(Some("oldest")),
+            Ok(BannerSort::Oldest)
+        );
+        assert_eq!(
+            validate_banner_list_sort(Some("ending_soon")),
+            Ok(BannerSort::EndingSoon)
+        );
+        assert!(validate_banner_list_sort(Some("title")).is_err());
+        assert!(validate_banner_list_sort(Some("")).is_err());
     }
 
     #[test]

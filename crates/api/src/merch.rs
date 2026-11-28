@@ -71,6 +71,7 @@ use sqlx::{FromRow, PgConnection, PgPool, Transaction};
 use uuid::Uuid;
 
 use crate::admin::require_admin;
+use crate::audit::{list_audit_for_target, record_admin_action, AdminAuditEntry};
 use crate::auth::AuthUser;
 use crate::media;
 use crate::product_images;
@@ -438,45 +439,272 @@ fn with_banner_image(mut banner: HomeBanner) -> HomeBanner {
     banner
 }
 
-/// One page of banners plus the total count.
+/// The banner lifecycle as SQL (admin banners remake): the
+/// one CASE every admin banner read shares — the status
+/// filter, the per-row derivation's cross-check and the
+/// summary buckets all speak it, and it mirrors
+/// `domain::banner_lifecycle` term for term (inactive
+/// dominates; expiry is `ends_at <= now()` — a banner is
+/// gone AT its end second, the half-open rule; the coupon
+/// status CASE, which stays live at its end instant, must
+/// NOT be copied here). `b` is the `home_banners` alias.
+const BANNER_STATUS_SQL: &str = "CASE WHEN NOT b.is_active THEN 'inactive' \
+    WHEN b.ends_at IS NOT NULL AND b.ends_at <= now() THEN 'expired' \
+    WHEN b.starts_at IS NOT NULL AND b.starts_at > now() THEN 'scheduled' \
+    ELSE 'live' END";
+
+/// One banner as the ADMIN surface serves it: the shared
+/// [`HomeBanner`] facts plus the derived lifecycle
+/// (`domain::banner_lifecycle` over the server clock — the
+/// admin list no longer re-derives it in the browser), the
+/// image-source kind, and the stored hotlink itself. The
+/// hotlink is exposed here (never on the public feed shape)
+/// because the admin editor must be able to show and clear
+/// the current value; it is no secret — a hotlinked banner's
+/// `image_url` already serves it to anonymous visitors.
 #[derive(Debug, Serialize)]
-pub struct BannerList {
-    pub items: Vec<HomeBanner>,
+pub struct AdminBanner {
+    #[serde(flatten)]
+    pub banner: HomeBanner,
+    /// `live` | `scheduled` | `expired` | `inactive`.
+    pub status: String,
+    /// `upload` | `external` | `none`.
+    pub image_source: String,
+    pub external_image_url: Option<String>,
+}
+
+/// Build the admin view of one banner row at `now`.
+fn admin_banner(banner: HomeBanner, now: DateTime<Utc>) -> AdminBanner {
+    let status = domain::banner_lifecycle(
+        banner.is_active,
+        banner.starts_at.map(|t| t.timestamp()),
+        banner.ends_at.map(|t| t.timestamp()),
+        now.timestamp(),
+    )
+    .to_string();
+    let image_source = if banner.storage_key.is_some() {
+        "upload"
+    } else if banner.external_image_url.is_some() {
+        "external"
+    } else {
+        "none"
+    }
+    .to_string();
+    let external_image_url = banner.external_image_url.clone();
+    AdminBanner {
+        banner: with_banner_image(banner),
+        status,
+        image_source,
+        external_image_url,
+    }
+}
+
+/// The admin banner queue's whole-queue summary (admin
+/// banners remake): computed over EVERY banner, never the
+/// filtered page, in one aggregate statement on the DB
+/// clock. The four lifecycle buckets partition the queue
+/// (`total = live + scheduled + expired + inactive`); the
+/// image split partitions it too; `ending_within_24h` /
+/// `ending_within_7d` are live-subsets, never buckets.
+/// `in_feed` / `overflow` state the feed cap honestly: the
+/// home feed carries at most [`HOME_BANNER_LIMIT`] live
+/// banners, so a live banner ranked past the cap is live
+/// here and carried nowhere — a displayed fact, not a
+/// hidden one.
+#[derive(Debug, Serialize)]
+pub struct AdminBannerSummary {
+    pub total: i64,
+    pub live: i64,
+    pub scheduled: i64,
+    pub expired: i64,
+    pub inactive: i64,
+    pub with_upload: i64,
+    pub with_external_image: i64,
+    pub text_only: i64,
+    pub ending_within_24h: i64,
+    pub ending_within_7d: i64,
+    pub in_feed: i64,
+    pub overflow: i64,
+}
+
+/// The summary row as stored (one aggregate SELECT).
+#[derive(Debug, FromRow)]
+struct BannerSummaryRow {
+    total: i64,
+    live: i64,
+    scheduled: i64,
+    expired: i64,
+    inactive: i64,
+    with_upload: i64,
+    with_external_image: i64,
+    text_only: i64,
+    ending_within_24h: i64,
+    ending_within_7d: i64,
+}
+
+/// Compute the whole-queue banner summary.
+pub async fn banner_summary(pool: &PgPool) -> Result<AdminBannerSummary, ApiError> {
+    let row: BannerSummaryRow = sqlx::query_as(&format!(
+        "SELECT COUNT(*)::bigint AS total, \
+         COUNT(*) FILTER (WHERE ({BANNER_STATUS_SQL}) = 'live')::bigint AS live, \
+         COUNT(*) FILTER (WHERE ({BANNER_STATUS_SQL}) = 'scheduled')::bigint AS scheduled, \
+         COUNT(*) FILTER (WHERE ({BANNER_STATUS_SQL}) = 'expired')::bigint AS expired, \
+         COUNT(*) FILTER (WHERE ({BANNER_STATUS_SQL}) = 'inactive')::bigint AS inactive, \
+         COUNT(*) FILTER (WHERE b.storage_key IS NOT NULL)::bigint AS with_upload, \
+         COUNT(*) FILTER (WHERE b.external_image_url IS NOT NULL)::bigint \
+             AS with_external_image, \
+         COUNT(*) FILTER (WHERE b.storage_key IS NULL \
+             AND b.external_image_url IS NULL)::bigint AS text_only, \
+         COUNT(*) FILTER (WHERE ({BANNER_STATUS_SQL}) = 'live' \
+             AND b.ends_at IS NOT NULL \
+             AND b.ends_at <= now() + interval '24 hours')::bigint AS ending_within_24h, \
+         COUNT(*) FILTER (WHERE ({BANNER_STATUS_SQL}) = 'live' \
+             AND b.ends_at IS NOT NULL \
+             AND b.ends_at <= now() + interval '7 days')::bigint AS ending_within_7d \
+         FROM home_banners b"
+    ))
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("banner summary", e))?;
+    let in_feed = row.live.min(HOME_BANNER_LIMIT);
+    Ok(AdminBannerSummary {
+        total: row.total,
+        live: row.live,
+        scheduled: row.scheduled,
+        expired: row.expired,
+        inactive: row.inactive,
+        with_upload: row.with_upload,
+        with_external_image: row.with_external_image,
+        text_only: row.text_only,
+        ending_within_24h: row.ending_within_24h,
+        ending_within_7d: row.ending_within_7d,
+        in_feed,
+        overflow: row.live - in_feed,
+    })
+}
+
+/// One page of the admin banner queue plus the total count
+/// of the FILTERED set and the whole-queue summary.
+#[derive(Debug, Serialize)]
+pub struct AdminBannerList {
+    pub items: Vec<AdminBanner>,
     pub total: i64,
     pub page: i64,
     pub limit: i64,
+    pub summary: AdminBannerSummary,
 }
 
-/// Every banner on the platform, in carousel order (admin
-/// view: windows and the active flag are shown, not applied).
+/// The validated admin banner-list filters.
+pub struct BannerListFilters {
+    /// One lifecycle value, already validated.
+    pub status: Option<String>,
+    /// LIKE-escaped search text (title / subtitle / link).
+    pub q: Option<String>,
+    pub sort: domain::BannerSort,
+}
+
+/// The admin banner queue (admin banners remake): every
+/// banner on the platform (windows and the active flag are
+/// shown, not applied — the lifecycle rides each row as
+/// `status`), filtered by lifecycle and search text, in a
+/// validated sort. Every sort ends in the `id` tiebreaker
+/// the pre-remake order lacked: `position` defaults to 0
+/// and `created_at` is transaction-time, so ties are the
+/// normal case, and a non-total order can repeat or skip a
+/// row across pages and disagree between this list and the
+/// home feed.
 pub async fn list_banners(
     pool: &PgPool,
     page: Option<i64>,
     limit: Option<i64>,
-) -> Result<BannerList, ApiError> {
+    filters: BannerListFilters,
+) -> Result<AdminBannerList, ApiError> {
     let (page, limit) = clamp_pagination(page, limit);
     let offset = (page - 1) * limit;
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM home_banners")
-        .fetch_one(pool)
-        .await
-        .map_err(|e| ApiError::internal("count banners", e))?;
-    let items: Vec<HomeBanner> = sqlx::query_as(&format!(
-        "SELECT {BANNER_COLUMNS} FROM home_banners \
-         ORDER BY position ASC, created_at ASC LIMIT $1 OFFSET $2"
+    let order_by = match filters.sort {
+        domain::BannerSort::Carousel => "b.position ASC, b.created_at ASC, b.id ASC",
+        domain::BannerSort::Newest => "b.created_at DESC, b.id DESC",
+        domain::BannerSort::Oldest => "b.created_at ASC, b.id ASC",
+        domain::BannerSort::EndingSoon => {
+            "b.ends_at ASC NULLS LAST, b.position ASC, b.created_at ASC, b.id ASC"
+        }
+    };
+    let like = filters
+        .q
+        .as_deref()
+        .map(domain::search_like_pattern);
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM home_banners b \
+         WHERE ($1::text IS NULL OR ({BANNER_STATUS_SQL}) = $1) \
+           AND ($2::text IS NULL OR b.title ILIKE $2 \
+             OR b.subtitle ILIKE $2 OR b.link_url ILIKE $2)"
     ))
+    .bind(filters.status.as_deref())
+    .bind(like.as_deref())
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("count banners", e))?;
+    let rows: Vec<HomeBanner> = sqlx::query_as(&format!(
+        "SELECT {BANNER_COLUMNS} FROM home_banners b \
+         WHERE ($1::text IS NULL OR ({BANNER_STATUS_SQL}) = $1) \
+           AND ($2::text IS NULL OR b.title ILIKE $2 \
+             OR b.subtitle ILIKE $2 OR b.link_url ILIKE $2) \
+         ORDER BY {order_by} LIMIT $3 OFFSET $4"
+    ))
+    .bind(filters.status.as_deref())
+    .bind(like.as_deref())
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
     .await
-    .map_err(|e| ApiError::internal("list banners", e))?
-    .into_iter()
-    .map(with_banner_image)
-    .collect();
-    Ok(BannerList {
+    .map_err(|e| ApiError::internal("list banners", e))?;
+    let now = Utc::now();
+    let items = rows
+        .into_iter()
+        .map(|row| admin_banner(row, now))
+        .collect();
+    Ok(AdminBannerList {
         items,
         total,
         page,
         limit,
+        summary: banner_summary(pool).await?,
+    })
+}
+
+/// One banner's admin detail: the admin list row plus its
+/// audit history and its raw click counts. The counts come
+/// from the append-only `merch_events` beacon — public,
+/// unauthenticated, un-deduplicated — so they are click
+/// EVENTS (bots and repeats included), never people or a
+/// rate; there are no impressions, so there is no CTR.
+#[derive(Debug, Serialize)]
+pub struct AdminBannerDetail {
+    #[serde(flatten)]
+    pub banner: AdminBanner,
+    pub clicks_total: i64,
+    pub clicks_today: i64,
+    pub audit_entries: Vec<AdminAuditEntry>,
+}
+
+/// Load one banner's admin detail (404 when absent).
+pub async fn get_admin_banner(pool: &PgPool, id: Uuid) -> Result<AdminBannerDetail, ApiError> {
+    let banner = get_banner(pool, id).await?;
+    let (clicks_total, clicks_today): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint, \
+         COUNT(*) FILTER (WHERE (created_at AT TIME ZONE 'Asia/Dhaka')::date \
+             = (now() AT TIME ZONE 'Asia/Dhaka')::date)::bigint \
+         FROM merch_events WHERE kind = 'banner_click' AND target_id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("count banner clicks", e))?;
+    Ok(AdminBannerDetail {
+        banner: admin_banner(banner, Utc::now()),
+        clicks_total,
+        clicks_today,
+        audit_entries: list_audit_for_target(pool, "banner", &id.to_string(), 20).await?,
     })
 }
 
@@ -535,7 +763,7 @@ fn validate_banner_fields(input: BannerFieldInput<'_>) -> Result<BannerFields, A
     };
     let external_image_url = match input.external_image_url {
         Some(raw) if !raw.trim().is_empty() => Some(
-            domain::validate_external_image_url(raw).map_err(ApiError::bad_request)?,
+            domain::validate_banner_external_image_url(raw).map_err(ApiError::bad_request)?,
         ),
         _ => None,
     };
@@ -556,13 +784,37 @@ fn validate_banner_fields(input: BannerFieldInput<'_>) -> Result<BannerFields, A
     })
 }
 
-/// Create a banner. A banner created WITH an external image
-/// URL starts hotlinked; one created without any image is a
-/// text slot until the upload endpoint gives it one (an
+/// The image-source kind a banner row carries, as the
+/// audit details and admin views name it.
+fn banner_image_source(banner: &HomeBanner) -> &'static str {
+    if banner.storage_key.is_some() {
+        "upload"
+    } else if banner.external_image_url.is_some() {
+        "external"
+    } else {
+        "none"
+    }
+}
+
+/// Create a banner (admin banners remake: the insert and
+/// its `banner.create` audit row commit in ONE transaction
+/// — before the remake, no banner mutation wrote an audit
+/// row at all). A banner created WITH an external image
+/// URL starts hotlinked; one created without any image is
+/// a text slot until the upload endpoint gives it one (an
 /// upload clears the hotlink — one image source, always).
-pub async fn create_banner(pool: &PgPool, input: CreateBannerInput) -> Result<HomeBanner, ApiError> {
+pub async fn create_banner(
+    pool: &PgPool,
+    admin_id: Uuid,
+    input: CreateBannerInput,
+) -> Result<HomeBanner, ApiError> {
+    // The title stays an Option in the input so a missing
+    // one reaches this validation as a JSON 400 instead of
+    // dying in the body extractor as a plain-text rejection
+    // (the remade surfaces' pattern).
+    let title = input.title.as_deref().unwrap_or("");
     let fields = validate_banner_fields(BannerFieldInput {
-        title: &input.title,
+        title,
         subtitle: input.subtitle.as_deref(),
         link_url: input.link_url.as_deref(),
         external_image_url: input.external_image_url.as_deref(),
@@ -571,6 +823,10 @@ pub async fn create_banner(pool: &PgPool, input: CreateBannerInput) -> Result<Ho
         ends_at: input.ends_at,
         is_active: input.is_active.unwrap_or(true),
     })?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin create banner", e))?;
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO home_banners (title, subtitle, link_url, external_image_url, \
          position, starts_at, ends_at, is_active) \
@@ -584,27 +840,92 @@ pub async fn create_banner(pool: &PgPool, input: CreateBannerInput) -> Result<Ho
     .bind(fields.starts_at)
     .bind(fields.ends_at)
     .bind(fields.is_active)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| ApiError::internal("create banner", e))?;
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "banner.create",
+        "banner",
+        Some(&id.to_string()),
+        Some(serde_json::json!({
+            "title": fields.title,
+            "position": fields.position,
+            "is_active": fields.is_active,
+            "image_source": if fields.external_image_url.is_some() {
+                "external"
+            } else {
+                "none"
+            },
+            "starts_at": fields.starts_at.map(|t| t.to_rfc3339()),
+            "ends_at": fields.ends_at.map(|t| t.to_rfc3339()),
+        })),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("commit create banner", e))?;
     get_banner(pool, id).await
 }
 
-/// Update a banner: provided fields override, absent fields
-/// keep their stored values, and the MERGED row must pass
-/// the same validation as a create (a patch that moves only
-/// `ends_at` still cannot invert the window). Text fields
-/// clear by sending an empty string (validation normalises
-/// blank to null); a stored window bound cannot be cleared
-/// through the patch — the bound fields carry no
-/// present-but-null distinction.
+/// Load one banner row inside a transaction, locked
+/// `FOR UPDATE` (404 when absent): the read every banner
+/// mutation merges and compares against, so a concurrent
+/// write can no longer be silently overwritten by a merge
+/// over a stale snapshot (the pre-remake update path's
+/// whole-row lost-update race).
+async fn load_banner_for_update(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> Result<HomeBanner, ApiError> {
+    let banner = sqlx::query_as(&format!(
+        "SELECT {BANNER_COLUMNS} FROM home_banners WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| ApiError::internal("load banner for update", e))?
+    .ok_or_else(|| ApiError::not_found("ব্যানার পাওয়া যায়নি — banner not found"))?;
+    Ok(with_banner_image(banner))
+}
+
+/// Update a banner (admin banners remake): provided fields
+/// override, absent fields keep their stored values, and
+/// the MERGED row must pass the same validation as a create
+/// (a patch that moves only `ends_at` still cannot invert
+/// the window). Text fields clear by sending an empty
+/// string (validation normalises blank to null). The window
+/// bounds are tri-state (the categories / product-images
+/// double-Option dialect): absent keeps the stored bound,
+/// an explicit `null` CLEARS it back to unbounded, a value
+/// sets it — before the remake the bounds carried no
+/// present-but-null distinction, so a bound set by mistake
+/// could never be removed short of delete-and-recreate.
+///
+/// The mutation canon applies: the row is locked
+/// `FOR UPDATE` inside one transaction; a patch whose
+/// merged, validated result equals the stored row in every
+/// field is a no-op — a 409 that writes NOTHING (no
+/// `updated_at` bump, no audit row; the coupon-terms
+/// precedent); a real change writes the row and ONE
+/// `banner.update` audit row naming the changed keys (the
+/// settings pattern) in the same transaction. The media
+/// cleanup for a source switch runs after the commit —
+/// object deletion is irreversible and non-transactional,
+/// and the row already renders the hotlink by then.
 pub async fn update_banner(
     state: &AppState,
+    admin_id: Uuid,
     id: Uuid,
     patch: UpdateBannerInput,
 ) -> Result<HomeBanner, ApiError> {
     let pool = state.require_pool()?;
-    let existing = get_banner(pool, id).await?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin update banner", e))?;
+    let existing = load_banner_for_update(&mut tx, id).await?;
     let fields = validate_banner_fields(BannerFieldInput {
         title: patch.title.as_deref().unwrap_or(&existing.title),
         subtitle: patch.subtitle.as_deref().or(existing.subtitle.as_deref()),
@@ -614,10 +935,52 @@ pub async fn update_banner(
             .as_deref()
             .or(existing.external_image_url.as_deref()),
         position: patch.position.unwrap_or(existing.position),
-        starts_at: patch.starts_at.or(existing.starts_at),
-        ends_at: patch.ends_at.or(existing.ends_at),
+        starts_at: match patch.starts_at {
+            Some(bound) => bound,
+            None => existing.starts_at,
+        },
+        ends_at: match patch.ends_at {
+            Some(bound) => bound,
+            None => existing.ends_at,
+        },
         is_active: patch.is_active.unwrap_or(existing.is_active),
     })?;
+    // The no-op check sits AFTER validation, against the
+    // locked row: validation normalises (trims, blank →
+    // null), so a re-sent title with different padding or
+    // the same instant in another offset form is correctly
+    // a no-op too.
+    let mut changed_keys: Vec<&str> = Vec::new();
+    if fields.title != existing.title {
+        changed_keys.push("title");
+    }
+    if fields.subtitle != existing.subtitle {
+        changed_keys.push("subtitle");
+    }
+    if fields.link_url != existing.link_url {
+        changed_keys.push("link_url");
+    }
+    if fields.external_image_url != existing.external_image_url {
+        changed_keys.push("external_image_url");
+    }
+    if fields.position != existing.position {
+        changed_keys.push("position");
+    }
+    if fields.starts_at != existing.starts_at {
+        changed_keys.push("starts_at");
+    }
+    if fields.ends_at != existing.ends_at {
+        changed_keys.push("ends_at");
+    }
+    if fields.is_active != existing.is_active {
+        changed_keys.push("is_active");
+    }
+    if changed_keys.is_empty() {
+        return Err(ApiError::conflict(
+            "ব্যানারটি ইতিমধ্যে এমনই আছে — কোনো পরিবর্তন হয়নি \
+             (the banner already has these values — nothing changed)",
+        ));
+    }
     // Setting a hotlink replaces an upload as the image
     // source (the CHECK allows only one); the uploaded
     // objects are deleted with the source switch so a
@@ -643,9 +1006,21 @@ pub async fn update_banner(
     .bind(fields.starts_at)
     .bind(fields.ends_at)
     .bind(fields.is_active)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| ApiError::internal("update banner", e))?;
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "banner.update",
+        "banner",
+        Some(&id.to_string()),
+        Some(serde_json::json!({ "changed_keys": changed_keys })),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("commit update banner", e))?;
     if switching_to_external {
         if let Some(key) = &existing.storage_key {
             media::delete_stored_image(state.media_store.as_ref(), key, existing.storage_width)
@@ -655,16 +1030,129 @@ pub async fn update_banner(
     get_banner(pool, id).await
 }
 
+/// The reorder acknowledgement: the new order itself is
+/// read back through the list, so the response carries
+/// only the fact and the count.
+#[derive(Debug, Serialize)]
+pub struct ReorderBannersResult {
+    pub reordered: bool,
+    pub count: i64,
+}
+
+/// Reorder the whole carousel (admin banners remake): the
+/// request names EVERY banner id in its new order (the
+/// store-pages exact-set rule) and the positions are
+/// restamped `0..n` in one transaction — which also heals
+/// the duplicate and negative positions free-form position
+/// editing accumulates. A set that is not exactly the
+/// platform's banners (missing, unknown or duplicated id)
+/// is a 400 that writes nothing. Audited as
+/// `banner.reorder` with no single target (the
+/// category-reorder precedent).
+pub async fn reorder_banners(
+    pool: &PgPool,
+    admin_id: Uuid,
+    ids: &[Uuid],
+) -> Result<ReorderBannersResult, ApiError> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin reorder banners", e))?;
+    let stored: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM home_banners FOR UPDATE")
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("lock banners for reorder", e))?;
+    let mut sorted_stored = stored.clone();
+    sorted_stored.sort();
+    let mut sorted_ids = ids.to_vec();
+    sorted_ids.sort();
+    if sorted_stored != sorted_ids {
+        return Err(ApiError::bad_request(
+            "তালিকাটি সব ব্যানারের হুবহু সেট নয় — কোনোটি বাদ, অচেনা বা দুবার আছে \
+             (the list must name every banner exactly once)",
+        ));
+    }
+    for (index, banner_id) in ids.iter().enumerate() {
+        sqlx::query("UPDATE home_banners SET position = $2, updated_at = now() WHERE id = $1")
+            .bind(banner_id)
+            .bind(index as i32)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| ApiError::internal("restamp banner position", e))?;
+    }
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "banner.reorder",
+        "banner",
+        None,
+        Some(serde_json::json!({ "count": ids.len() })),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("commit reorder banners", e))?;
+    Ok(ReorderBannersResult {
+        reordered: true,
+        count: ids.len() as i64,
+    })
+}
+
 /// Delete a banner and its uploaded objects (a hotlink has
-/// nothing to delete — the URL was never ours).
-pub async fn delete_banner(state: &AppState, id: Uuid) -> Result<(), ApiError> {
+/// nothing to delete — the URL was never ours). Hard delete
+/// stays (admin banners remake): a banner is platform-owned
+/// ephemeral copy — no seller, no balance, no transactional
+/// history references it — and deactivation (`is_active`)
+/// is the reversible removal the UI offers first. What the
+/// remake changes is the accountability: the delete and its
+/// `banner.delete` audit row commit in ONE transaction,
+/// and the audit detail is a SNAPSHOT (title, link, window,
+/// image source, lifetime click count) — the audit log is
+/// the surviving record once the row is gone (the
+/// category-delete precedent; the banner's `merch_events`
+/// counts themselves survive but lose their title). The
+/// uploaded objects are deleted after the commit.
+pub async fn delete_banner(state: &AppState, admin_id: Uuid, id: Uuid) -> Result<(), ApiError> {
     let pool = state.require_pool()?;
-    let existing = get_banner(pool, id).await?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin delete banner", e))?;
+    let existing = load_banner_for_update(&mut tx, id).await?;
+    let clicks_total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM merch_events \
+         WHERE kind = 'banner_click' AND target_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("count banner clicks for delete", e))?;
     sqlx::query("DELETE FROM home_banners WHERE id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| ApiError::internal("delete banner", e))?;
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "banner.delete",
+        "banner",
+        Some(&id.to_string()),
+        Some(serde_json::json!({
+            "title": existing.title,
+            "link_url": existing.link_url,
+            "position": existing.position,
+            "is_active": existing.is_active,
+            "image_source": banner_image_source(&existing),
+            "starts_at": existing.starts_at.map(|t| t.to_rfc3339()),
+            "ends_at": existing.ends_at.map(|t| t.to_rfc3339()),
+            "banner_clicks_total": clicks_total,
+        })),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("commit delete banner", e))?;
     if let Some(key) = &existing.storage_key {
         media::delete_stored_image(state.media_store.as_ref(), key, existing.storage_width).await;
     }
@@ -673,13 +1161,24 @@ pub async fn delete_banner(state: &AppState, id: Uuid) -> Result<(), ApiError> {
 
 /// Upload a banner's image through the Wave 51 pipeline
 /// (sniff → decode → EXIF → derived sizes), under the
-/// deterministic base key `site/banners/<id>` — a re-upload
-/// replaces the same objects (the old set is deleted first,
-/// so a smaller re-upload cannot leave a stale larger
-/// derived size behind). The upload becomes the banner's one
-/// image source: any hotlink is cleared.
+/// deterministic base key `site/banners/<id>`. The upload
+/// becomes the banner's one image source: any hotlink is
+/// cleared. Audited as `banner.image_upload` in the same
+/// transaction as the row update (admin banners remake).
+///
+/// Ordering (remake fix): the pre-remake path deleted the
+/// old objects BEFORE storing the new set — a store failure
+/// mid-re-upload left the row pointing at a key whose
+/// objects were gone (a plausible URL that 404s). Now the
+/// new set is stored FIRST (same-named objects overwrite in
+/// place), and only the STALE objects — sizes the old width
+/// planned that the new image does not produce — are
+/// deleted afterwards. A failure before the row update
+/// leaves inert orphans the reaper collects, never a
+/// dangling reference.
 pub async fn upload_banner_image(
     state: &AppState,
+    admin_id: Uuid,
     id: Uuid,
     bytes: &[u8],
     declared_content_type: Option<&str>,
@@ -688,15 +1187,34 @@ pub async fn upload_banner_image(
     let existing = get_banner(pool, id).await?;
     let base_key = format!("site/banners/{id}");
     let processed = media::process_upload(&base_key, bytes, declared_content_type)?;
-    if existing.storage_key.is_some() {
-        media::delete_stored_image(state.media_store.as_ref(), &base_key, existing.storage_width)
-            .await;
-    }
     media::store_processed(state.media_store.as_ref(), &processed).await?;
+    if existing.storage_key.is_some() {
+        let new_keys: std::collections::HashSet<&str> =
+            processed.objects.iter().map(|object| object.key.as_str()).collect();
+        for stale_key in media::all_object_keys(&base_key, existing.storage_width) {
+            if !new_keys.contains(stale_key.as_str()) {
+                if let Err(err) = state.media_store.delete(&stale_key).await {
+                    eprintln!(
+                        "banner stale-object delete of {stale_key} failed ({}): {}",
+                        err.code, err.message
+                    );
+                }
+            }
+        }
+    }
     let width = i32::try_from(processed.width)
         .map_err(|_| ApiError::internal_any("banner image width", "width out of range"))?;
     let height = i32::try_from(processed.height)
         .map_err(|_| ApiError::internal_any("banner image height", "height out of range"))?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin banner image upload", e))?;
+    // The row may have been deleted while the objects were
+    // being stored: the locked load is the existence check,
+    // and its 404 leaves the stored objects as orphans for
+    // the reaper instead of resurrecting the banner.
+    load_banner_for_update(&mut tx, id).await?;
     sqlx::query(
         "UPDATE home_banners SET storage_key = $2, width = $3, height = $4, \
          external_image_url = NULL, updated_at = now() WHERE id = $1",
@@ -705,9 +1223,25 @@ pub async fn upload_banner_image(
     .bind(&base_key)
     .bind(width)
     .bind(height)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| ApiError::internal("store banner image", e))?;
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "banner.image_upload",
+        "banner",
+        Some(&id.to_string()),
+        Some(serde_json::json!({
+            "image_source": "upload",
+            "width": width,
+            "height": height,
+        })),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("commit banner image upload", e))?;
     get_banner(pool, id).await
 }
 
@@ -715,10 +1249,21 @@ pub async fn upload_banner_image(
 /// A hotlinked banner has no upload to remove — clearing a
 /// hotlink is an update (PATCH with an empty
 /// `external_image_url`, which validation normalises to
-/// null), so this is a 400 there, not a silent no-op.
-pub async fn delete_banner_image(state: &AppState, id: Uuid) -> Result<HomeBanner, ApiError> {
+/// null), so this is a 400 there, not a silent no-op. The
+/// row clear and its `banner.image_delete` audit row commit
+/// in one transaction (admin banners remake); the objects
+/// are deleted after the commit.
+pub async fn delete_banner_image(
+    state: &AppState,
+    admin_id: Uuid,
+    id: Uuid,
+) -> Result<HomeBanner, ApiError> {
     let pool = state.require_pool()?;
-    let existing = get_banner(pool, id).await?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin delete banner image", e))?;
+    let existing = load_banner_for_update(&mut tx, id).await?;
     let Some(key) = existing.storage_key.clone() else {
         return Err(ApiError::bad_request(
             "this banner has no uploaded image to remove — \
@@ -730,9 +1275,21 @@ pub async fn delete_banner_image(state: &AppState, id: Uuid) -> Result<HomeBanne
          updated_at = now() WHERE id = $1",
     )
     .bind(id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| ApiError::internal("clear banner image", e))?;
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "banner.image_delete",
+        "banner",
+        Some(&id.to_string()),
+        Some(serde_json::json!({ "image_source": "upload" })),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("commit delete banner image", e))?;
     media::delete_stored_image(state.media_store.as_ref(), &key, existing.storage_width).await;
     get_banner(pool, id).await
 }
@@ -741,7 +1298,11 @@ pub async fn delete_banner_image(state: &AppState, id: Uuid) -> Result<HomeBanne
 
 #[derive(Deserialize)]
 pub struct CreateBannerInput {
-    pub title: String,
+    /// An Option on purpose: a missing title must reach the
+    /// service's validation as a JSON 400, not die in the
+    /// body extractor as a plain-text rejection (the remade
+    /// surfaces' pattern).
+    pub title: Option<String>,
     pub subtitle: Option<String>,
     pub link_url: Option<String>,
     pub external_image_url: Option<String>,
@@ -758,9 +1319,37 @@ pub struct UpdateBannerInput {
     pub link_url: Option<String>,
     pub external_image_url: Option<String>,
     pub position: Option<i32>,
-    pub starts_at: Option<DateTime<Utc>>,
-    pub ends_at: Option<DateTime<Utc>>,
+    /// Tri-state (admin banners remake): absent keeps the
+    /// stored bound, an explicit `null` clears it back to
+    /// unbounded, a value sets it — the double-Option
+    /// dialect of `categories::UpdateCategoryInput.parent_id`
+    /// and `product_images::ImagePlacementInput`.
+    #[serde(default)]
+    pub starts_at: Option<Option<DateTime<Utc>>>,
+    #[serde(default)]
+    pub ends_at: Option<Option<DateTime<Utc>>>,
     pub is_active: Option<bool>,
+}
+
+/// The admin banner-list query (admin banners remake): the
+/// filters are Strings parsed and validated inside the
+/// handler, so a malformed value is the handler's JSON 400,
+/// never a plain-text extractor rejection.
+#[derive(Deserialize)]
+pub struct BannerListQuery {
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+    pub status: Option<String>,
+    pub q: Option<String>,
+    pub sort: Option<String>,
+}
+
+/// The reorder request: every banner id, in its new
+/// carousel order (the exact-set rule lives in
+/// [`reorder_banners`]).
+#[derive(Deserialize)]
+pub struct ReorderBannersInput {
+    pub ids: Vec<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -774,11 +1363,45 @@ pub struct MerchListQuery {
 pub async fn list_banners_handler(
     State(state): State<AppState>,
     user: AuthUser,
-    Query(query): Query<MerchListQuery>,
-) -> Result<Json<BannerList>, ApiError> {
+    Query(query): Query<BannerListQuery>,
+) -> Result<Json<AdminBannerList>, ApiError> {
     require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    Ok(Json(list_banners(pool, query.page, query.limit).await?))
+    // Fail-closed filters: an unknown lifecycle or sort is
+    // a 400 naming the allowed set, never a silent ignore.
+    let status = match query.status.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(value @ ("live" | "scheduled" | "expired" | "inactive")) => {
+            Some(value.to_string())
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "status must be one of: live, scheduled, expired, inactive",
+            ))
+        }
+    };
+    let sort = domain::validate_banner_list_sort(query.sort.as_deref())
+        .map_err(ApiError::bad_request)?;
+    let q = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    Ok(Json(
+        list_banners(pool, query.page, query.limit, BannerListFilters { status, q, sort })
+            .await?,
+    ))
+}
+
+pub async fn get_banner_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<AdminBannerDetail>, ApiError> {
+    require_admin(&state, &user).await?;
+    let pool = state.require_pool()?;
+    Ok(Json(get_admin_banner(pool, id).await?))
 }
 
 pub async fn create_banner_handler(
@@ -786,9 +1409,9 @@ pub async fn create_banner_handler(
     user: AuthUser,
     Json(input): Json<CreateBannerInput>,
 ) -> Result<(StatusCode, Json<HomeBanner>), ApiError> {
-    require_admin(&state, &user).await?;
+    let admin = require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    let banner = create_banner(pool, input).await?;
+    let banner = create_banner(pool, admin.id, input).await?;
     Ok((StatusCode::CREATED, Json(banner)))
 }
 
@@ -798,8 +1421,8 @@ pub async fn update_banner_handler(
     Path(id): Path<Uuid>,
     Json(patch): Json<UpdateBannerInput>,
 ) -> Result<Json<HomeBanner>, ApiError> {
-    require_admin(&state, &user).await?;
-    Ok(Json(update_banner(&state, id, patch).await?))
+    let admin = require_admin(&state, &user).await?;
+    Ok(Json(update_banner(&state, admin.id, id, patch).await?))
 }
 
 pub async fn delete_banner_handler(
@@ -807,9 +1430,19 @@ pub async fn delete_banner_handler(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&state, &user).await?;
-    delete_banner(&state, id).await?;
+    let admin = require_admin(&state, &user).await?;
+    delete_banner(&state, admin.id, id).await?;
     Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
+}
+
+pub async fn reorder_banners_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(input): Json<ReorderBannersInput>,
+) -> Result<Json<ReorderBannersResult>, ApiError> {
+    let admin = require_admin(&state, &user).await?;
+    let pool = state.require_pool()?;
+    Ok(Json(reorder_banners(pool, admin.id, &input.ids).await?))
 }
 
 pub async fn upload_banner_image_handler(
@@ -818,9 +1451,16 @@ pub async fn upload_banner_image_handler(
     Path(id): Path<Uuid>,
     multipart: Multipart,
 ) -> Result<Json<HomeBanner>, ApiError> {
-    require_admin(&state, &user).await?;
+    let admin = require_admin(&state, &user).await?;
     let form = product_images::read_upload_form(multipart).await?;
-    let banner = upload_banner_image(&state, id, &form.bytes, form.content_type.as_deref()).await?;
+    let banner = upload_banner_image(
+        &state,
+        admin.id,
+        id,
+        &form.bytes,
+        form.content_type.as_deref(),
+    )
+    .await?;
     Ok(Json(banner))
 }
 
@@ -829,8 +1469,8 @@ pub async fn delete_banner_image_handler(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<HomeBanner>, ApiError> {
-    require_admin(&state, &user).await?;
-    Ok(Json(delete_banner_image(&state, id).await?))
+    let admin = require_admin(&state, &user).await?;
+    Ok(Json(delete_banner_image(&state, admin.id, id).await?))
 }
 
 // ---------------------------------------------------------------------------
@@ -1963,7 +2603,7 @@ pub async fn build_home_feed(pool: &PgPool, now: DateTime<Utc>) -> Result<HomeFe
         "SELECT {BANNER_COLUMNS} FROM home_banners \
          WHERE is_active AND (starts_at IS NULL OR starts_at <= $1) \
            AND (ends_at IS NULL OR $1 < ends_at) \
-         ORDER BY position ASC, created_at ASC LIMIT $2"
+         ORDER BY position ASC, created_at ASC, id ASC LIMIT $2"
     ))
     .bind(now)
     .bind(HOME_BANNER_LIMIT)
