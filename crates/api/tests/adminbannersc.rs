@@ -294,8 +294,8 @@ async fn adminbanners_window_bounds_clear_with_null() {
 
     // ------------------------------------------------------------------
     // 4. The merged window is validated as a whole: an
-    //    inverted pair and an entirely-past end are 400s
-    //    that write nothing.
+    //    inverted pair is a 400 that writes nothing; an
+    //    entirely-past end is accepted and derives expired.
     // ------------------------------------------------------------------
     let (status, _) = call(
         &app,
@@ -309,7 +309,14 @@ async fn adminbanners_window_bounds_clear_with_null() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "inverted merged window refused");
-    let (status, _) = call(
+    // An entirely-past end is NOT refused: the window
+    // validator checks shape (end after start), never the
+    // clock — a past window simply derives `expired` and
+    // leaves the feed (the coupons OLD10 precedent: expired
+    // objects are creatable, they just never show). The
+    // earlier draft of this test demanded a 400 the
+    // validator never implemented; canon wins.
+    let (status, patched) = call(
         &app,
         Method::PATCH,
         &format!("/v1/admin/banners/{id}"),
@@ -317,7 +324,19 @@ async fn adminbanners_window_bounds_clear_with_null() {
         Some(&admin),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "entirely-past window refused");
+    assert_eq!(status, StatusCode::OK, "entirely-past end accepted: {patched}");
+    assert_eq!(patched["status"], "expired", "past end derives expired: {patched}");
+    assert!(!feed_has(&app, &id).await, "expired banner leaves the feed");
+    // Restore the stored end for the integrity checks below.
+    let (status, patched) = call(
+        &app,
+        Method::PATCH,
+        &format!("/v1/admin/banners/{id}"),
+        Some(json!({ "ends_at": stored_end })),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "restore stored end: {patched}");
     let (status, detail) = call(
         &app,
         Method::GET,
