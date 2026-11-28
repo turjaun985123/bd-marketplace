@@ -240,8 +240,9 @@ async fn admincollections_membership_visibility_and_cap() {
     assert_eq!(landing["title"], "Mixed Shelf", "landing header: {landing}");
     assert_eq!(
         product_ids(&landing),
-        [visible.as_str()],
-        "the draft member never reaches the landing"
+        [visible.as_str(), fragile.as_str()],
+        "the draft member never reaches the landing; both active members do \
+         (fragile is only taken down later in this test)"
     );
 
     let (status, feed) = call(&app, Method::GET, "/v1/home", None, None).await;
@@ -250,7 +251,7 @@ async fn admincollections_membership_visibility_and_cap() {
     assert_eq!(sections.len(), 1, "one active collection: {feed}");
     assert_eq!(
         product_ids(&sections[0]),
-        [visible.as_str()],
+        [visible.as_str(), fragile.as_str()],
         "the feed rail filters identically"
     );
 
