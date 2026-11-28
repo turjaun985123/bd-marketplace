@@ -163,26 +163,6 @@ async fn add_to_cart(app: &Router, token: &str, product_id: &str, quantity: i64)
     assert_eq!(status, StatusCode::CREATED, "add to cart: {body}");
 }
 
-/// Checkout the buyer's current cart with COD, delivering to
-/// the given phone number.
-async fn checkout_cod(app: &Router, token: &str, delivery_phone: &str) -> Value {
-    let (status, body) = call(
-        app,
-        Method::POST,
-        "/v1/orders",
-        Some(json!({
-            "delivery_name": "Test Buyer",
-            "delivery_phone": delivery_phone,
-            "delivery_address": "House 9, Road 3, Khulna",
-            "delivery_zone": "inside_dhaka",
-            "payment_method": "cod"
-        })),
-        Some(token),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "cod checkout: {body}");
-    body
-}
 
 /// Move one sub-order to a new status as its seller.
 async fn set_sub_order_status(
@@ -202,39 +182,6 @@ async fn set_sub_order_status(
     .await
 }
 
-/// Buy one unit and drive the order all the way to delivered
-/// through the DEV courier; returns (order id, sub-order id).
-async fn buy_and_deliver(
-    app: &Router,
-    buyer: &str,
-    buyer_phone: &str,
-    seller: &str,
-    product_id: &str,
-) -> (String, String) {
-    add_to_cart(app, buyer, product_id, 1).await;
-    let order = checkout_cod(app, buyer, buyer_phone).await;
-    let order_id = order["id"].as_str().expect("order id").to_string();
-    let sub_order_id = order["sub_orders"][0]["id"]
-        .as_str()
-        .expect("sub-order id")
-        .to_string();
-
-    let (status, body) = set_sub_order_status(app, seller, &sub_order_id, "confirmed").await;
-    assert_eq!(status, StatusCode::OK, "confirm: {body}");
-
-    let uri = format!("/v1/seller/sub-orders/{sub_order_id}/shipment");
-    let (status, shipment) = call(app, Method::POST, &uri, Some(json!({})), Some(seller)).await;
-    assert_eq!(status, StatusCode::CREATED, "book shipment: {shipment}");
-    let shipment_id = shipment["id"].as_str().expect("shipment id").to_string();
-
-    // Four polls walk the DEV courier created -> delivered.
-    for _ in 0..4 {
-        let uri = format!("/v1/shipments/{shipment_id}/refresh");
-        let (status, _) = call(app, Method::POST, &uri, None, Some(seller)).await;
-        assert_eq!(status, StatusCode::OK, "refresh");
-    }
-    (order_id, sub_order_id)
-}
 
 /// POST a return request for a sub-order as a buyer.
 async fn request_return(
@@ -268,19 +215,6 @@ async fn approve_return(app: &Router, seller: &str, return_id: &str) {
     assert_eq!(status, StatusCode::OK, "approve return: {body}");
 }
 
-/// Seller rejects a return request (with a note).
-async fn reject_return(app: &Router, seller: &str, return_id: &str) {
-    let uri = format!("/v1/seller/return-requests/{return_id}/reject");
-    let (status, body) = call(
-        app,
-        Method::POST,
-        &uri,
-        Some(json!({ "note": "ক্ষতিগ্রস্ত পণ্য গ্রহণযোগ্য নয়" })),
-        Some(seller),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "reject return: {body}");
-}
 
 /// Seller marks a return received; returns the seller view
 /// (with the refund snapshot).
@@ -291,20 +225,6 @@ async fn receive_return(app: &Router, seller: &str, return_id: &str) -> Value {
     body
 }
 
-/// Buy one unit, deliver it, and open a return on it;
-/// returns (order id, sub-order id, return id).
-async fn buy_deliver_return(
-    app: &Router,
-    buyer: &str,
-    buyer_phone: &str,
-    seller: &str,
-    product_id: &str,
-) -> (String, String, String) {
-    let (order_id, sub_order_id) =
-        buy_and_deliver(app, buyer, buyer_phone, seller, product_id).await;
-    let return_id = make_return(app, buyer, &sub_order_id).await;
-    (order_id, sub_order_id, return_id)
-}
 
 /// Clean slate so the test is re-runnable against the same
 /// database (the admincoupons superset list — it MUST
