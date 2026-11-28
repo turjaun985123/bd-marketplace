@@ -494,7 +494,7 @@ async fn settle_online(app: &Router, gateway_ref: &str, amount_poisha: i64) {
 /// refunded_at set?) from the database (ground truth).
 async fn payment_row(pool: &PgPool, payment_id: &str) -> (String, i64, bool) {
     sqlx::query_as(
-        "SELECT status, refund_amount_poisha, refunded_at IS NOT NULL FROM payments WHERE id = $1",
+        "SELECT status, refund_amount_poisha, refunded_at IS NOT NULL FROM payments WHERE id = $1::uuid",
     )
     .bind(payment_id)
     .fetch_one(pool)
