@@ -335,7 +335,7 @@ async fn admincollections_membership_visibility_and_cap() {
     assert_eq!(status, StatusCode::OK, "landing after restore: {landing}");
     assert_eq!(
         product_ids(&landing),
-        [&visible, &fragile],
+        [visible.as_str(), fragile.as_str()],
         "the restored member reappears in membership order, the draft stays out"
     );
 
