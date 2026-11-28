@@ -2568,7 +2568,9 @@ pub fn build_app(state: AppState) -> Router {
         )
         .route(
             "/v1/admin/collections",
-            get(merch::list_collections_handler).post(merch::create_collection_handler),
+            get(merch::list_collections_handler)
+                .post(merch::create_collection_handler)
+                .put(merch::reorder_collections_handler),
         )
         .route(
             "/v1/admin/collections/:id",

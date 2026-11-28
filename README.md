@@ -1570,6 +1570,7 @@ miss one that committed:
 | `user.set_admin` / `user.unset_admin` | user id | the admin-flag toggle (detail: `{is_admin}` — the new value only, never the target's phone; transactional since the admin users remake, HI-81) |
 | `gift_card.disable` / `gift_card.enable` / `gift_card.adjust` | gift card id | the admin gift-card mutations (since Wave 60; details completed by the admin gift cards remake: disable carries the required `{store_id, reason}`, enable preserves the outgoing `{previous_reason}`, adjust carries `{delta_poisha, balance_before_poisha, balance_after_poisha, note}`; the card's code and hash are never detail values) |
 | `banner.create` / `banner.update` / `banner.delete` / `banner.reorder` / `banner.image_upload` / `banner.image_delete` | banner id (reorder: —) | the admin banner mutations (since the admin banners remake; before it NO banner mutation was audited at all. Update carries `{changed_keys}`, delete the destroyed row's snapshot incl. `banner_clicks_total`, reorder `{count}`, image upload `{image_source, width, height}`) |
+| `collection.create` / `collection.update` / `collection.delete` / `collection.reorder` / `collection.set_products` | collection id (reorder: —) | the admin platform-collection mutations (since the admin collections remake; before it NO collection mutation was audited at all. Update carries `{changed_keys}`, delete the destroyed row's snapshot incl. `product_count` + `collection_views_total`, reorder `{count}`, set_products `{product_count, previous_product_count}`) |
 
 The read side identifies the acting admin by MASKED
 phone only. What is never logged: any secret value
@@ -1585,7 +1586,7 @@ are set by the API and (subset) by the Next.js config;
 anything deployed in front of them (a reverse proxy
 that strips or overrides headers) can silently undo
 them — verify with `curl -I` after deploying. The
-audit log covers the ten admin action families above;
+audit log covers the eleven admin action families above;
 seller-side and buyer-side actions are not in it (their
 own histories — stock adjustments, payment events —
 already exist from earlier waves).
@@ -8423,4 +8424,106 @@ defect OUTSIDE the surface itself.
   clicks keep counting in platform totals. Collections
   and flash sales share merch.rs and were censused with
   the same audit/lock gaps — they are NOT fixed here;
-  their own remakes are next in the queue.
+  collections were fixed by their own remake directly
+  below, and flash sales' remake is next in the queue.
+
+**Admin collections remake (2026-11-29, the thirteenth
+surface of the admin remake program; 21 analysis
+agents):** Wave 52's platform collections (admin-curated
+shelves on the home feed + `/collections/<slug>`
+landings — NOT the Wave 54 seller store collections,
+which are a separate surface over separate tables) had
+the family's worst audit hole and a silent data-loss
+bug in the membership editor.
+
+- **The editor could delete members by opening it (the
+  headline).** The admin detail silently clamped its
+  membership load to 200 while membership writes were
+  uncapped, and the page's editor treated that truncated
+  list as the complete state: opening a collection with
+  more than 200 members and pressing Save — even with no
+  edit — permanently deleted every member past 200 via
+  the exact-replace write. Membership is now capped at
+  100 on write (the shared domain rule the store
+  collections already obeyed; the platform path had never
+  applied it), and the admin detail loads the COMPLETE
+  membership, so the editor's starting state is always
+  the true set.
+- **Audit: collections had NONE.** All four mutations
+  (create / update / delete / set_products) discarded
+  the admin identity; no `collection.*` family existed.
+  Now the eleventh audit family — create (identity
+  snapshot), update (`{changed_keys}`), delete (the
+  destroyed row's snapshot incl. member count and
+  lifetime view count), reorder (`{count}`, no single
+  target) and set_products (`{product_count,
+  previous_product_count}`) — each in the mutation's own
+  transaction, behind the row locks the surface never
+  had. Update follows the mutation canon (a no-op patch
+  is a 409 that writes nothing), and the membership
+  write locks the collection row first: concurrent
+  replaces previously merged into a UNION of both lists,
+  and a replace racing a delete surfaced as an
+  FK-violation 500 or a phantom 200 for a collection
+  that no longer existed — both are a clean serialized
+  result or a 404 now.
+- **Membership visibility — surfaced, not refused.**
+  Membership admission stays existence-only BY DECISION
+  (the flash-sale precedent is identical: existence at
+  write, the visibility triple at read): a draft,
+  archived, taken-down or suspended-store product may be
+  a member; every public read (landing, home feed,
+  counts) already filtered it out, and it reappears if
+  it becomes public again. What changed is honesty:
+  list rows and the detail now carry `product_count`
+  (true membership) beside `visible_product_count`
+  (what visitors see), the detail flags each member
+  `publicly_visible`, and the page's picker now searches
+  the ADMIN product queue (the old picker searched the
+  public catalogue, where a non-public product was
+  unfindable) with status / takedown / suspended-store
+  badges on members and results alike. An all-hidden
+  collection no longer masquerades as an empty one.
+- **Ordering + reorder.** There was no reorder endpoint
+  and neither the admin list nor the home feed had a
+  final tiebreaker (position defaults to 0,
+  `created_at` is transaction time — ties are the
+  default). `PUT /v1/admin/collections` restamps all
+  positions `0..n` against an exact id set (the banner
+  rule), and every collection ordering now ends in
+  `id ASC`, list and feed in agreement.
+- **List rebuilt to canon.** Envelope + whole-queue
+  summary (total / active / inactive / empty /
+  with-hidden-members / lifetime view events /
+  `in_feed` + `overflow` against the feed's
+  4-collection cap), fail-closed `status` filter,
+  LIKE-escaped search over title / subtitle / slug, and
+  domain-validated sorts. The detail composes the row,
+  the full membership, RAW view-event counts (the
+  public beacon's counts — bots and repeats included)
+  and the audit history. Create's slug/title are
+  optional-typed now, so a missing field is a JSON 400
+  from validation, not a plain-text extractor rejection.
+  The admin page is rebuilt to the remake standard
+  (summary chips, filters/search/sorts, expandable
+  detail, Dialog-driven mutations, Dhaka timestamps,
+  409 freeze-and-reload) and its heading now says
+  PLATFORM collections — it was byte-identical to the
+  seller store-collections page's heading. No
+  migration: the schema needed nothing.
+- **Deliberately NOT done.** The slug stays editable
+  (renaming 404s the old public URL — no redirect/alias
+  system exists anywhere in the codebase; the edit
+  dialog now warns in exactly those terms). Delete
+  stays a hard delete (the banner precedent: audited
+  snapshot, membership cascades, deactivate offered
+  first). Collections gain no scheduling window and no
+  cover image — the lifecycle is the active flag alone
+  and the feed section IS a rail of the first visible
+  members; inventing either would be a feature, not a
+  remake. Flash sales share the audit hole still; their
+  own remake is next. Per-collection view counts run
+  one unindexed `merch_events` scan per detail open
+  (the table is indexed on `(kind, created_at)` only) —
+  acceptable at this scale; a `(kind, target_id)` index
+  is the noted follow-up if the beacon grows.

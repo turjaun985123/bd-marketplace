@@ -6706,6 +6706,37 @@ pub fn validate_banner_list_sort(sort: Option<&str>) -> Result<BannerSort, &'sta
     }
 }
 
+/// The admin collection queue's sort orders (admin
+/// collections remake). `HomeOrder` is the pre-remake
+/// behaviour — the order the home feed shows — and the
+/// default. The API layer maps each variant to a fixed
+/// ORDER BY fragment — user input never reaches the SQL
+/// text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionSort {
+    HomeOrder,
+    Newest,
+    Oldest,
+    TitleAsc,
+}
+
+/// Validate an admin collection-list `sort` parameter
+/// (admin collections remake): absent means
+/// [`CollectionSort::HomeOrder`]; an unknown value is an
+/// error naming the allowed set, in the style of
+/// [`validate_banner_list_sort`].
+pub fn validate_collection_list_sort(
+    sort: Option<&str>,
+) -> Result<CollectionSort, &'static str> {
+    match sort {
+        None | Some("home_order") => Ok(CollectionSort::HomeOrder),
+        Some("newest") => Ok(CollectionSort::Newest),
+        Some("oldest") => Ok(CollectionSort::Oldest),
+        Some("title_asc") => Ok(CollectionSort::TitleAsc),
+        Some(_) => Err("sort must be one of: home_order, newest, oldest, title_asc"),
+    }
+}
+
 /// Validate an optional merchandising window (a banner's):
 /// when both bounds are present the window must be non-empty
 /// — it ends strictly after it starts. A single bound (or
@@ -15061,6 +15092,32 @@ mod tests {
         );
         assert!(validate_banner_list_sort(Some("title")).is_err());
         assert!(validate_banner_list_sort(Some("")).is_err());
+    }
+
+    #[test]
+    fn collection_list_sort_validation() {
+        assert_eq!(
+            validate_collection_list_sort(None),
+            Ok(CollectionSort::HomeOrder)
+        );
+        assert_eq!(
+            validate_collection_list_sort(Some("home_order")),
+            Ok(CollectionSort::HomeOrder)
+        );
+        assert_eq!(
+            validate_collection_list_sort(Some("newest")),
+            Ok(CollectionSort::Newest)
+        );
+        assert_eq!(
+            validate_collection_list_sort(Some("oldest")),
+            Ok(CollectionSort::Oldest)
+        );
+        assert_eq!(
+            validate_collection_list_sort(Some("title_asc")),
+            Ok(CollectionSort::TitleAsc)
+        );
+        assert!(validate_collection_list_sort(Some("position")).is_err());
+        assert!(validate_collection_list_sort(Some("")).is_err());
     }
 
     #[test]

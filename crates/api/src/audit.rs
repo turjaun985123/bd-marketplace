@@ -110,8 +110,26 @@
 //!   — detail `{image_source}` (admin banners remake:
 //!   before it, NO merch mutation wrote an audit row at
 //!   all — banners are the family's first members;
-//!   collections and flash sales still write none, a known
-//!   gap their own remakes own).
+//!   flash sales still write none, a known gap their own
+//!   remake owns).
+//! - `collection.create` — target `collection`, detail
+//!   `{slug, title, position, is_active}` (the created
+//!   row's identity snapshot), `collection.update` —
+//!   detail `{changed_keys}` (the settings pattern: key
+//!   NAMES only, never values), `collection.delete` —
+//!   detail `{slug, title, position, is_active,
+//!   product_count, collection_views_total}` (a full
+//!   snapshot: the row is gone afterwards, so this detail
+//!   is the surviving record — the category-delete rule;
+//!   the view count is snapshotted because the append-only
+//!   `merch_events` rows outlive the collection but lose
+//!   their title join), `collection.reorder` — detail
+//!   `{count}`, no target (the category-reorder shape),
+//!   `collection.set_products` — detail `{product_count,
+//!   previous_product_count}` (counts only: the member ids
+//!   themselves are the collection detail's business, not
+//!   the log's) (admin collections remake: before it, NO
+//!   collection mutation wrote an audit row at all).
 //! - `user.set_admin`, `user.unset_admin` — target `user`,
 //!   detail `{is_admin}` (admin users remake): the admin-flag
 //!   toggle is the platform's most privileged write, and

@@ -7742,11 +7742,65 @@ export interface MerchCollectionDetail extends MerchCollection {
   products: Product[];
 }
 
-export interface MerchCollectionList {
-  items: MerchCollection[];
+/**
+ * One collection as the ADMIN surface serves it (admin
+ * collections remake): the stored row plus its membership
+ * counts — every member, and the members the public
+ * surfaces would show right now. The gap between the two
+ * is members visitors cannot see.
+ */
+export interface AdminCollection extends MerchCollection {
+  product_count: number;
+  visible_product_count: number;
+}
+
+/**
+ * The whole-queue collection summary: total = active +
+ * inactive; empty / with_hidden_members are triage
+ * signals that overlap the buckets; collection_views_total
+ * is the lifetime beacon count and includes views of
+ * since-deleted collections; in_feed/overflow state the
+ * home feed's 4-collection cap honestly.
+ */
+export interface AdminCollectionSummary {
+  total: number;
+  active: number;
+  inactive: number;
+  empty: number;
+  with_hidden_members: number;
+  collection_views_total: number;
+  in_feed: number;
+  overflow: number;
+}
+
+export interface AdminCollectionList {
+  items: AdminCollection[];
   total: number;
   page: number;
   limit: number;
+  summary: AdminCollectionSummary;
+}
+
+/**
+ * One member of an admin collection detail: the product
+ * plus whether the public surfaces would show it right now
+ * (active product, active store, not taken down).
+ */
+export interface AdminCollectionMember extends Product {
+  publicly_visible: boolean;
+}
+
+/**
+ * One collection's admin detail: the list row, the
+ * COMPLETE membership with per-member visibility, its raw
+ * view-event counts (the public beacon's counts — bots and
+ * repeats included) and its audit history.
+ */
+export interface AdminCollectionDetail extends AdminCollection {
+  products: AdminCollectionMember[];
+  views_total: number;
+  views_today: number;
+  audit_entries: AdminAuditEntry[];
 }
 
 export interface CollectionInput {
@@ -7757,14 +7811,23 @@ export interface CollectionInput {
   position?: number;
 }
 
-/** GET /v1/admin/collections — every collection, home order. */
+/** GET /v1/admin/collections — the admin queue (filters + whole-queue summary). */
 export function listAdminCollections(
   token: string,
-  params?: { page?: number; limit?: number }
-): Promise<MerchCollectionList> {
+  params?: {
+    page?: number;
+    limit?: number;
+    status?: string;
+    q?: string;
+    sort?: string;
+  }
+): Promise<AdminCollectionList> {
   const search = new URLSearchParams();
   if (params?.page) search.set("page", String(params.page));
   if (params?.limit) search.set("limit", String(params.limit));
+  if (params?.status) search.set("status", params.status);
+  if (params?.q) search.set("q", params.q);
+  if (params?.sort) search.set("sort", params.sort);
   const qs = search.toString();
   return call(`/v1/admin/collections${qs ? `?${qs}` : ""}`, { token });
 }
@@ -7777,12 +7840,24 @@ export function createAdminCollection(
   return call("/v1/admin/collections", { method: "POST", token, body: input });
 }
 
-/** GET /v1/admin/collections/:id — the collection + its products. */
+/** GET /v1/admin/collections/:id — detail with full membership, visibility flags, view counts + audit history. */
 export function getAdminCollection(
   token: string,
   id: string
-): Promise<MerchCollectionDetail> {
+): Promise<AdminCollectionDetail> {
   return call(`/v1/admin/collections/${id}`, { token });
+}
+
+/**
+ * PUT /v1/admin/collections — reorder all collections: the
+ * ids name every collection exactly once, in the new
+ * order; positions are restamped 0..n server-side.
+ */
+export function reorderAdminCollections(
+  token: string,
+  ids: string[]
+): Promise<{ reordered: boolean; count: number }> {
+  return call("/v1/admin/collections", { method: "PUT", token, body: { ids } });
 }
 
 /** PATCH /v1/admin/collections/:id. */

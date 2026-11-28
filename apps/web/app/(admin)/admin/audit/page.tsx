@@ -36,6 +36,11 @@ const ACTION_OPTIONS = [
   "banner.reorder",
   "banner.image_upload",
   "banner.image_delete",
+  "collection.create",
+  "collection.update",
+  "collection.delete",
+  "collection.reorder",
+  "collection.set_products",
   "user.set_admin",
   "user.unset_admin",
 ];

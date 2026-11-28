@@ -1523,13 +1523,164 @@ pub struct CollectionDetail {
     pub products: Vec<Product>,
 }
 
-/// One page of collections plus the total count.
+/// One collection as the ADMIN surface serves it (admin
+/// collections remake): the stored row plus its membership
+/// counts — every member, and the members the public
+/// surfaces would show right now (active product in an
+/// active store, not taken down). The gap between the two
+/// counts is the members an admin has curated in that
+/// visitors cannot see; before the remake no payload
+/// carried either count, so an empty collection and a
+/// fully-hidden one were indistinguishable from the list.
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct AdminCollection {
+    pub id: Uuid,
+    pub slug: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub is_active: bool,
+    pub position: i32,
+    pub product_count: i64,
+    pub visible_product_count: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+const ADMIN_COLLECTION_COLUMNS: &str = "c.id, c.slug, c.title, c.subtitle, \
+    c.is_active, c.position, \
+    (SELECT COUNT(*)::bigint FROM collection_products cp \
+      WHERE cp.collection_id = c.id) AS product_count, \
+    (SELECT COUNT(*)::bigint FROM collection_products cp \
+       JOIN products p ON p.id = cp.product_id \
+       JOIN stores s ON s.id = p.store_id \
+      WHERE cp.collection_id = c.id AND p.status = 'active' \
+        AND s.status = 'active' AND p.admin_hidden_at IS NULL) \
+        AS visible_product_count, \
+    c.created_at, c.updated_at";
+
+/// One member of an admin collection detail: the full
+/// product view plus whether the public surfaces would
+/// show it right now — the flag the membership editor
+/// labels honestly instead of letting a draft, a taken-down
+/// product or a suspended store's product sit in the list
+/// indistinguishable from a live one.
 #[derive(Debug, Serialize)]
-pub struct CollectionList {
-    pub items: Vec<Collection>,
+pub struct AdminCollectionMember {
+    #[serde(flatten)]
+    pub product: Product,
+    pub publicly_visible: bool,
+}
+
+/// One collection's admin detail (admin collections
+/// remake): the admin list row, the COMPLETE membership
+/// (never the truncated display load — the membership
+/// editor replaces the whole set, so a truncated starting
+/// state would delete the tail on save), its raw view
+/// counts and its audit history. The view counts come from
+/// the append-only `merch_events` beacon — public,
+/// unauthenticated, un-deduplicated — so they are view
+/// EVENTS (bots and repeats included), never people.
+#[derive(Debug, Serialize)]
+pub struct AdminCollectionDetail {
+    #[serde(flatten)]
+    pub collection: AdminCollection,
+    pub products: Vec<AdminCollectionMember>,
+    pub views_total: i64,
+    pub views_today: i64,
+    pub audit_entries: Vec<AdminAuditEntry>,
+}
+
+/// The admin collection queue's whole-queue summary
+/// (admin collections remake): computed over EVERY
+/// collection, never the filtered page. `total = active +
+/// inactive`; `empty` (no members at all) and
+/// `with_hidden_members` (at least one member the public
+/// cannot see) overlap the buckets on purpose — they are
+/// triage signals, not a partition. `collection_views_total`
+/// is the lifetime beacon count from
+/// [`merchandising_stats`] — it includes views of
+/// since-deleted collections (the events are append-only),
+/// so it can exceed the sum over the collections that
+/// still exist. `in_feed` / `overflow` state the home-feed
+/// cap honestly, as the banner summary does: the feed
+/// carries at most [`HOME_COLLECTION_LIMIT`] active
+/// collections.
+#[derive(Debug, Serialize)]
+pub struct AdminCollectionSummary {
+    pub total: i64,
+    pub active: i64,
+    pub inactive: i64,
+    pub empty: i64,
+    pub with_hidden_members: i64,
+    pub collection_views_total: i64,
+    pub in_feed: i64,
+    pub overflow: i64,
+}
+
+/// The summary row as stored (one aggregate SELECT).
+#[derive(Debug, FromRow)]
+struct CollectionSummaryRow {
+    total: i64,
+    active: i64,
+    inactive: i64,
+    empty: i64,
+    with_hidden_members: i64,
+}
+
+/// Compute the whole-queue collection summary.
+pub async fn collection_summary(pool: &PgPool) -> Result<AdminCollectionSummary, ApiError> {
+    let row: CollectionSummaryRow = sqlx::query_as(
+        "SELECT COUNT(*)::bigint AS total, \
+         COUNT(*) FILTER (WHERE c.is_active)::bigint AS active, \
+         COUNT(*) FILTER (WHERE NOT c.is_active)::bigint AS inactive, \
+         COUNT(*) FILTER (WHERE NOT EXISTS \
+             (SELECT 1 FROM collection_products cp \
+               WHERE cp.collection_id = c.id))::bigint AS empty, \
+         COUNT(*) FILTER (WHERE EXISTS \
+             (SELECT 1 FROM collection_products cp \
+                JOIN products p ON p.id = cp.product_id \
+                JOIN stores s ON s.id = p.store_id \
+               WHERE cp.collection_id = c.id \
+                 AND NOT (p.status = 'active' AND s.status = 'active' \
+                     AND p.admin_hidden_at IS NULL)))::bigint \
+             AS with_hidden_members \
+         FROM collections c",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("collection summary", e))?;
+    let views_total = merchandising_stats(pool).await?.collection_views_total;
+    let in_feed = row.active.min(HOME_COLLECTION_LIMIT);
+    Ok(AdminCollectionSummary {
+        total: row.total,
+        active: row.active,
+        inactive: row.inactive,
+        empty: row.empty,
+        with_hidden_members: row.with_hidden_members,
+        collection_views_total: views_total,
+        in_feed,
+        overflow: row.active - in_feed,
+    })
+}
+
+/// One page of the admin collection queue plus the total
+/// count of the FILTERED set and the whole-queue summary.
+#[derive(Debug, Serialize)]
+pub struct AdminCollectionList {
+    pub items: Vec<AdminCollection>,
     pub total: i64,
     pub page: i64,
     pub limit: i64,
+    pub summary: AdminCollectionSummary,
+}
+
+/// The validated admin collection-list filters.
+pub struct CollectionListFilters {
+    /// `is_active` to match, already validated.
+    pub status: Option<bool>,
+    /// LIKE-escaped search text (title / subtitle / slug).
+    pub q: Option<String>,
+    pub sort: domain::CollectionSort,
 }
 
 /// Is this database error a unique-violation (SQLSTATE
@@ -1541,35 +1692,118 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
         .is_some_and(|code| code == "23505")
 }
 
-/// Every collection on the platform, in home-page order
-/// (admin view: inactive collections included).
+/// The admin collection queue (admin collections remake):
+/// every collection on the platform (inactive included —
+/// the active flag is shown, not applied), filtered by
+/// status and search text, in a validated sort, each row
+/// carrying its membership counts. Every sort ends in the
+/// `id` tiebreaker the pre-remake order lacked: `position`
+/// defaults to 0 and `created_at` is transaction-time, so
+/// ties are the normal case, and a non-total order can
+/// repeat or skip a row across pages and disagree between
+/// this list and the home feed (the banner queue's defect,
+/// fixed there and here).
 pub async fn list_collections(
     pool: &PgPool,
     page: Option<i64>,
     limit: Option<i64>,
-) -> Result<CollectionList, ApiError> {
+    filters: CollectionListFilters,
+) -> Result<AdminCollectionList, ApiError> {
     let (page, limit) = clamp_pagination(page, limit);
     let offset = (page - 1) * limit;
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM collections")
-        .fetch_one(pool)
-        .await
-        .map_err(|e| ApiError::internal("count collections", e))?;
-    let items: Vec<Collection> = sqlx::query_as(&format!(
-        "SELECT {COLLECTION_COLUMNS} FROM collections \
-         ORDER BY position ASC, created_at ASC LIMIT $1 OFFSET $2"
+    let order_by = match filters.sort {
+        domain::CollectionSort::HomeOrder => "c.position ASC, c.created_at ASC, c.id ASC",
+        domain::CollectionSort::Newest => "c.created_at DESC, c.id DESC",
+        domain::CollectionSort::Oldest => "c.created_at ASC, c.id ASC",
+        domain::CollectionSort::TitleAsc => "c.title ASC, c.id ASC",
+    };
+    let like = filters.q.as_deref().map(domain::search_like_pattern);
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM collections c \
+         WHERE ($1::boolean IS NULL OR c.is_active = $1) \
+           AND ($2::text IS NULL OR c.title ILIKE $2 \
+             OR c.subtitle ILIKE $2 OR c.slug ILIKE $2)",
+    )
+    .bind(filters.status)
+    .bind(like.as_deref())
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("count collections", e))?;
+    let items: Vec<AdminCollection> = sqlx::query_as(&format!(
+        "SELECT {ADMIN_COLLECTION_COLUMNS} FROM collections c \
+         WHERE ($1::boolean IS NULL OR c.is_active = $1) \
+           AND ($2::text IS NULL OR c.title ILIKE $2 \
+             OR c.subtitle ILIKE $2 OR c.slug ILIKE $2) \
+         ORDER BY {order_by} LIMIT $3 OFFSET $4"
     ))
+    .bind(filters.status)
+    .bind(like.as_deref())
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("list collections", e))?;
-    Ok(CollectionList {
+    Ok(AdminCollectionList {
         items,
         total,
         page,
         limit,
+        summary: collection_summary(pool).await?,
     })
 }
+
+/// Load one collection as the admin surface serves it
+/// (404 when absent).
+pub async fn load_admin_collection(
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<AdminCollection, ApiError> {
+    sqlx::query_as(&format!(
+        "SELECT {ADMIN_COLLECTION_COLUMNS} FROM collections c WHERE c.id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::internal("load admin collection", e))?
+    .ok_or_else(|| ApiError::not_found("collection not found"))
+}
+
+/// Load one collection row inside a transaction, locked
+/// `FOR UPDATE` (404 when absent): the read every
+/// collection mutation merges and compares against, so a
+/// concurrent write can no longer be silently overwritten
+/// by a merge over a stale snapshot (the pre-remake update
+/// path's whole-row lost-update race — the banner helper's
+/// twin).
+async fn load_collection_for_update(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> Result<Collection, ApiError> {
+    let collection = sqlx::query_as(&format!(
+        "SELECT {COLLECTION_COLUMNS} FROM collections WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| ApiError::internal("load collection for update", e))?
+    .ok_or_else(|| ApiError::not_found("কালেকশন পাওয়া যায়নি — collection not found"))?;
+    Ok(collection)
+}
+
+/// The member-load ceiling (admin collections remake):
+/// display callers pass small explicit limits (the home
+/// feed's 8) or the 200 default, but the ADMIN DETAIL
+/// passes [`COLLECTION_DETAIL_PRODUCT_LIMIT`] because the
+/// membership editor replaces the whole set — a truncated
+/// starting state would silently delete the tail on save
+/// (the pre-remake editor's data-loss bug: the detail
+/// clamped at 200 while membership itself was uncapped).
+const COLLECTION_PRODUCT_LOAD_MAX: i64 = 10_000;
+
+/// The explicit limit the admin collection detail loads
+/// its membership with: effectively unbounded (membership
+/// is capped at 100 on write), never the display default.
+const COLLECTION_DETAIL_PRODUCT_LIMIT: i64 = COLLECTION_PRODUCT_LOAD_MAX;
 
 /// Load one collection by id (404 when absent).
 pub async fn get_collection(pool: &PgPool, id: Uuid) -> Result<Collection, ApiError> {
@@ -1597,8 +1831,9 @@ pub async fn get_collection_by_slug(pool: &PgPool, slug: &str) -> Result<Collect
 
 /// A collection's products in membership order. `public_only`
 /// applies the storefront visibility rule (active product in
-/// an active store); the admin form passes false so the
-/// picker shows exactly what was picked, drafts included.
+/// an active store, not taken down by the platform); the
+/// admin form passes false so the picker shows exactly what
+/// was picked, drafts included.
 pub async fn load_collection_products(
     pool: &PgPool,
     collection_id: Uuid,
@@ -1610,7 +1845,7 @@ pub async fn load_collection_products(
     } else {
         ""
     };
-    let limit = limit.unwrap_or(200).clamp(1, 200);
+    let limit = limit.unwrap_or(200).clamp(1, COLLECTION_PRODUCT_LOAD_MAX);
     let mut products: Vec<Product> = sqlx::query_as(&format!(
         "SELECT {PRODUCT_COLUMNS} FROM collection_products cp \
          JOIN products p ON p.id = cp.product_id \
@@ -1644,6 +1879,70 @@ pub async fn collection_detail(
     })
 }
 
+/// One collection's admin detail (admin collections
+/// remake): the admin list row, the complete membership
+/// with a per-member public-visibility flag, its raw view
+/// counts and its audit history (404 when absent).
+pub async fn get_admin_collection(
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<AdminCollectionDetail, ApiError> {
+    let collection = load_admin_collection(pool, id).await?;
+    let products = load_collection_products(
+        pool,
+        id,
+        false,
+        Some(COLLECTION_DETAIL_PRODUCT_LIMIT),
+    )
+    .await?;
+    // The per-member visibility flag: the same triple the
+    // public loader filters on, evaluated per member so the
+    // editor can label the ones visitors cannot see. The
+    // product view itself carries the product and takedown
+    // state but not the store's status — hence this probe.
+    let flags: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT cp.product_id, \
+         (p.status = 'active' AND s.status = 'active' \
+             AND p.admin_hidden_at IS NULL) \
+         FROM collection_products cp \
+         JOIN products p ON p.id = cp.product_id \
+         JOIN stores s ON s.id = p.store_id \
+         WHERE cp.collection_id = $1",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("collection member visibility", e))?;
+    let visible: std::collections::HashMap<Uuid, bool> = flags.into_iter().collect();
+    let members = products
+        .into_iter()
+        .map(|product| {
+            let publicly_visible = visible.get(&product.id).copied().unwrap_or(false);
+            AdminCollectionMember {
+                product,
+                publicly_visible,
+            }
+        })
+        .collect();
+    let (views_total, views_today): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint, \
+         COUNT(*) FILTER (WHERE (created_at AT TIME ZONE 'Asia/Dhaka')::date \
+             = (now() AT TIME ZONE 'Asia/Dhaka')::date)::bigint \
+         FROM merch_events WHERE kind = 'collection_view' AND target_id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("count collection views", e))?;
+    Ok(AdminCollectionDetail {
+        collection,
+        products: members,
+        views_total,
+        views_today,
+        audit_entries: list_audit_for_target(pool, "collection", &id.to_string(), 20).await?,
+    })
+}
+
 /// The PUBLIC landing view of one collection, by slug: an
 /// inactive collection is a 404 (it is not a page the
 /// platform currently publishes), and the products are the
@@ -1663,19 +1962,35 @@ pub async fn public_collection_by_slug(
     })
 }
 
-/// Create a collection. The slug is unique across the
-/// platform (it is a URL namespace) — a collision is a 409.
+/// Create a collection (admin collections remake: the
+/// insert and its `collection.create` audit row commit in
+/// ONE transaction — before the remake, no collection
+/// mutation wrote an audit row at all). The slug is unique
+/// across the platform (it is a URL namespace) — a
+/// collision is a 409.
 pub async fn create_collection(
     pool: &PgPool,
+    admin_id: Uuid,
     input: CreateCollectionInput,
 ) -> Result<Collection, ApiError> {
-    let slug = domain::validate_collection_slug(input.slug.trim())
+    // Slug and title stay Options in the input so a missing
+    // one reaches this validation as a JSON 400 instead of
+    // dying in the body extractor as a plain-text rejection
+    // (the remade surfaces' pattern).
+    let slug = domain::validate_collection_slug(input.slug.as_deref().unwrap_or("").trim())
         .map_err(ApiError::bad_request)?
         .to_string();
-    let title = domain::validate_merch_title(&input.title).map_err(ApiError::bad_request)?;
+    let title = domain::validate_merch_title(input.title.as_deref().unwrap_or(""))
+        .map_err(ApiError::bad_request)?;
     let subtitle =
         domain::validate_merch_subtitle(input.subtitle.as_deref(), domain::MAX_COLLECTION_SUBTITLE_CHARS)
             .map_err(ApiError::bad_request)?;
+    let is_active = input.is_active.unwrap_or(true);
+    let position = input.position.unwrap_or(0);
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin create collection", e))?;
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO collections (slug, title, subtitle, is_active, position) \
          VALUES ($1, $2, $3, $4, $5) RETURNING id",
@@ -1683,9 +1998,9 @@ pub async fn create_collection(
     .bind(&slug)
     .bind(&title)
     .bind(&subtitle)
-    .bind(input.is_active.unwrap_or(true))
-    .bind(input.position.unwrap_or(0))
-    .fetch_one(pool)
+    .bind(is_active)
+    .bind(position)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
         if is_unique_violation(&e) {
@@ -1697,19 +2012,59 @@ pub async fn create_collection(
             ApiError::internal("create collection", e)
         }
     })?;
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "collection.create",
+        "collection",
+        Some(&id.to_string()),
+        Some(serde_json::json!({
+            "slug": slug,
+            "title": title,
+            "position": position,
+            "is_active": is_active,
+        })),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("commit create collection", e))?;
     get_collection(pool, id).await
 }
 
-/// Update a collection: provided fields override, absent
-/// fields keep their stored values, the merged row passes
-/// create's validation, and a slug change into another
-/// collection's slug is the same 409 as a colliding create.
+/// Update a collection (admin collections remake):
+/// provided fields override, absent fields keep their
+/// stored values, and the MERGED row passes create's
+/// validation. The subtitle follows the platform's
+/// text-field convention (the Wave 18 branding rule): an
+/// empty or whitespace-only string CLEARS it; absent (or
+/// JSON `null`, which deserializes identically) keeps it.
+///
+/// The mutation canon applies: the row is locked
+/// `FOR UPDATE` inside one transaction (the pre-remake
+/// path merged over an unlocked read and wrote the whole
+/// row, so two admins editing different fields silently
+/// reverted each other — including reactivating a
+/// deactivated collection); a patch whose merged,
+/// validated result equals the stored row is a no-op — a
+/// 409 that writes NOTHING (no `updated_at` bump, no
+/// audit row); a real change writes the row and ONE
+/// `collection.update` audit row naming the changed keys
+/// in the same transaction. A slug change into another
+/// collection's slug is the same 409 as a colliding
+/// create. NOTE the slug is the public URL: renaming one
+/// 404s the old landing address — there is no redirect.
 pub async fn update_collection(
     pool: &PgPool,
+    admin_id: Uuid,
     id: Uuid,
     patch: UpdateCollectionInput,
 ) -> Result<Collection, ApiError> {
-    let existing = get_collection(pool, id).await?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin update collection", e))?;
+    let existing = load_collection_for_update(&mut tx, id).await?;
     let slug = match patch.slug.as_deref() {
         Some(raw) => domain::validate_collection_slug(raw.trim())
             .map_err(ApiError::bad_request)?
@@ -1728,6 +2083,34 @@ pub async fn update_collection(
         .map_err(ApiError::bad_request)?,
         None => existing.subtitle.clone(),
     };
+    let is_active = patch.is_active.unwrap_or(existing.is_active);
+    let position = patch.position.unwrap_or(existing.position);
+    // The no-op check sits AFTER validation, against the
+    // locked row: validation normalises (trims, blank →
+    // null), so a re-sent title with different padding is
+    // correctly a no-op too.
+    let mut changed_keys: Vec<&str> = Vec::new();
+    if slug != existing.slug {
+        changed_keys.push("slug");
+    }
+    if title != existing.title {
+        changed_keys.push("title");
+    }
+    if subtitle != existing.subtitle {
+        changed_keys.push("subtitle");
+    }
+    if is_active != existing.is_active {
+        changed_keys.push("is_active");
+    }
+    if position != existing.position {
+        changed_keys.push("position");
+    }
+    if changed_keys.is_empty() {
+        return Err(ApiError::conflict(
+            "কালেকশনটি ইতিমধ্যে এমনই আছে — কোনো পরিবর্তন হয়নি \
+             (the collection already has these values — nothing changed)",
+        ));
+    }
     sqlx::query(
         "UPDATE collections SET slug = $2, title = $3, subtitle = $4, \
          is_active = $5, position = $6, updated_at = now() WHERE id = $1",
@@ -1736,9 +2119,9 @@ pub async fn update_collection(
     .bind(&slug)
     .bind(&title)
     .bind(&subtitle)
-    .bind(patch.is_active.unwrap_or(existing.is_active))
-    .bind(patch.position.unwrap_or(existing.position))
-    .execute(pool)
+    .bind(is_active)
+    .bind(position)
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         if is_unique_violation(&e) {
@@ -1750,18 +2133,154 @@ pub async fn update_collection(
             ApiError::internal("update collection", e)
         }
     })?;
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "collection.update",
+        "collection",
+        Some(&id.to_string()),
+        Some(serde_json::json!({ "changed_keys": changed_keys })),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("commit update collection", e))?;
     get_collection(pool, id).await
 }
 
-/// Delete a collection (its membership rows cascade).
-pub async fn delete_collection(pool: &PgPool, id: Uuid) -> Result<(), ApiError> {
-    let existing = get_collection(pool, id).await?;
+/// Delete a collection (admin collections remake): a
+/// hard delete, kept from the banner precedent — a
+/// collection is platform-owned ephemeral merchandising
+/// with no transactional history; its membership rows
+/// cascade (they mean nothing without it) and the
+/// products themselves are untouched. Deactivation
+/// (`is_active`) is the reversible removal the UI offers
+/// first. The delete and its `collection.delete` audit
+/// row commit in ONE transaction, the row locked
+/// `FOR UPDATE`, and the audit detail is a full snapshot
+/// — including the member count and the lifetime view
+/// count, because the append-only `merch_events` rows
+/// survive the delete but lose their title join, so this
+/// detail is the surviving record (the category-delete
+/// rule).
+pub async fn delete_collection(
+    pool: &PgPool,
+    admin_id: Uuid,
+    id: Uuid,
+) -> Result<(), ApiError> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin delete collection", e))?;
+    let existing = load_collection_for_update(&mut tx, id).await?;
+    let product_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM collection_products WHERE collection_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("count collection members for delete", e))?;
+    let views_total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM merch_events \
+         WHERE kind = 'collection_view' AND target_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("count collection views for delete", e))?;
     sqlx::query("DELETE FROM collections WHERE id = $1")
         .bind(existing.id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| ApiError::internal("delete collection", e))?;
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "collection.delete",
+        "collection",
+        Some(&id.to_string()),
+        Some(serde_json::json!({
+            "slug": existing.slug,
+            "title": existing.title,
+            "position": existing.position,
+            "is_active": existing.is_active,
+            "product_count": product_count,
+            "collection_views_total": views_total,
+        })),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("commit delete collection", e))?;
     Ok(())
+}
+
+/// The reorder acknowledgement: the new order itself is
+/// read back through the list, so the response carries
+/// only the fact and the count.
+#[derive(Debug, Serialize)]
+pub struct ReorderCollectionsResult {
+    pub reordered: bool,
+    pub count: i64,
+}
+
+/// Reorder all collections (admin collections remake):
+/// the request names EVERY collection id in its new order
+/// (the store-pages exact-set rule) and the positions are
+/// restamped `0..n` in one transaction — which also heals
+/// the duplicate and negative positions free-form position
+/// editing accumulates. A set that is not exactly the
+/// platform's collections (missing, unknown or duplicated
+/// id) is a 400 that writes nothing. Audited as
+/// `collection.reorder` with no single target (the
+/// category-reorder precedent).
+pub async fn reorder_collections(
+    pool: &PgPool,
+    admin_id: Uuid,
+    ids: &[Uuid],
+) -> Result<ReorderCollectionsResult, ApiError> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin reorder collections", e))?;
+    let stored: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM collections FOR UPDATE")
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("lock collections for reorder", e))?;
+    let mut sorted_stored = stored.clone();
+    sorted_stored.sort();
+    let mut sorted_ids = ids.to_vec();
+    sorted_ids.sort();
+    if sorted_stored != sorted_ids {
+        return Err(ApiError::bad_request(
+            "তালিকাটি সব কালেকশনের হুবহু সেট নয় — কোনোটি বাদ, অচেনা বা দুবার আছে \
+             (the list must name every collection exactly once)",
+        ));
+    }
+    for (index, collection_id) in ids.iter().enumerate() {
+        sqlx::query("UPDATE collections SET position = $2, updated_at = now() WHERE id = $1")
+            .bind(collection_id)
+            .bind(index as i32)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| ApiError::internal("restamp collection position", e))?;
+    }
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "collection.reorder",
+        "collection",
+        None,
+        Some(serde_json::json!({ "count": ids.len() })),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("commit reorder collections", e))?;
+    Ok(ReorderCollectionsResult {
+        reordered: true,
+        count: ids.len() as i64,
+    })
 }
 
 /// Replace a collection's membership with the given ordered
@@ -1771,12 +2290,34 @@ pub async fn delete_collection(pool: &PgPool, id: Uuid) -> Result<(), ApiError> 
 /// named twice is a 400 — the membership's primary key would
 /// refuse it anyway, but the admin deserves the reason, not
 /// a constraint name. An empty list clears the collection.
+///
+/// Membership admission is existence-only BY DESIGN (admin
+/// collections remake, confirming the pre-remake rule and
+/// the flash-sale precedent): a draft, archived, taken-down
+/// or suspended-store product may be a member — the public
+/// reads filter it out while it is non-public and it
+/// reappears if it becomes public again; the admin detail
+/// labels each member's current visibility instead of the
+/// write refusing it. The size is capped by the shared
+/// domain rule ([`domain::MAX_COLLECTION_PRODUCTS`]) the
+/// store collections already obey — before the remake the
+/// platform path was uncapped, which is also what made the
+/// old detail truncation destructive.
+///
+/// The mutation canon applies (admin collections remake):
+/// the collection row is locked `FOR UPDATE` as the
+/// transaction's first statement — serializing concurrent
+/// replaces (which previously merged into a UNION of both
+/// lists) and turning a racing delete into a clean 404
+/// instead of an FK-violation 500 or a phantom success —
+/// and ONE `collection.set_products` audit row commits
+/// with the replace.
 pub async fn set_collection_products(
     pool: &PgPool,
+    admin_id: Uuid,
     collection_id: Uuid,
     product_ids: Vec<Uuid>,
 ) -> Result<CollectionDetail, ApiError> {
-    let collection = get_collection(pool, collection_id).await?;
     let mut seen = std::collections::HashSet::new();
     for product_id in &product_ids {
         if !seen.insert(*product_id) {
@@ -1786,10 +2327,20 @@ pub async fn set_collection_products(
             )));
         }
     }
+    domain::validate_collection_product_count(product_ids.len() as i64)
+        .map_err(ApiError::bad_request)?;
     let mut tx = pool
         .begin()
         .await
         .map_err(|e| ApiError::internal("begin collection membership transaction", e))?;
+    let collection = load_collection_for_update(&mut tx, collection_id).await?;
+    let previous_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM collection_products WHERE collection_id = $1",
+    )
+    .bind(collection_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("count previous collection membership", e))?;
     for product_id in &product_ids {
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM products WHERE id = $1)")
@@ -1820,6 +2371,18 @@ pub async fn set_collection_products(
         .await
         .map_err(|e| ApiError::internal("insert collection membership", e))?;
     }
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "collection.set_products",
+        "collection",
+        Some(&collection_id.to_string()),
+        Some(serde_json::json!({
+            "product_count": product_ids.len(),
+            "previous_product_count": previous_count,
+        })),
+    )
+    .await?;
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("commit collection membership", e))?;
@@ -1830,8 +2393,11 @@ pub async fn set_collection_products(
 
 #[derive(Deserialize)]
 pub struct CreateCollectionInput {
-    pub slug: String,
-    pub title: String,
+    // Options so a missing slug/title reaches the domain
+    // validation as a JSON 400 instead of dying in the
+    // body extractor (the remade surfaces' pattern).
+    pub slug: Option<String>,
+    pub title: Option<String>,
     pub subtitle: Option<String>,
     pub is_active: Option<bool>,
     pub position: Option<i32>,
@@ -1851,16 +2417,66 @@ pub struct SetCollectionProductsInput {
     pub product_ids: Vec<Uuid>,
 }
 
+/// The admin collection-list query (admin collections
+/// remake): the filters are Strings parsed and validated
+/// inside the handler, so a malformed value is the
+/// handler's JSON 400, never a plain-text extractor
+/// rejection.
+#[derive(Deserialize)]
+pub struct CollectionListQuery {
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+    pub status: Option<String>,
+    pub q: Option<String>,
+    pub sort: Option<String>,
+}
+
+/// The reorder request: every collection id, in its new
+/// home-page order (the exact-set rule lives in
+/// [`reorder_collections`]).
+#[derive(Deserialize)]
+pub struct ReorderCollectionsInput {
+    pub ids: Vec<Uuid>,
+}
+
 // Collection handlers (thin; admin writes behind the guard)
 
 pub async fn list_collections_handler(
     State(state): State<AppState>,
     user: AuthUser,
-    Query(query): Query<MerchListQuery>,
-) -> Result<Json<CollectionList>, ApiError> {
+    Query(query): Query<CollectionListQuery>,
+) -> Result<Json<AdminCollectionList>, ApiError> {
     require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    Ok(Json(list_collections(pool, query.page, query.limit).await?))
+    // Fail-closed filters: an unknown status or sort is a
+    // 400 naming the allowed set, never a silent ignore.
+    let status = match query.status.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some("active") => Some(true),
+        Some("inactive") => Some(false),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "status must be one of: active, inactive",
+            ))
+        }
+    };
+    let sort = domain::validate_collection_list_sort(query.sort.as_deref())
+        .map_err(ApiError::bad_request)?;
+    let q = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    Ok(Json(
+        list_collections(
+            pool,
+            query.page,
+            query.limit,
+            CollectionListFilters { status, q, sort },
+        )
+        .await?,
+    ))
 }
 
 pub async fn create_collection_handler(
@@ -1868,9 +2484,9 @@ pub async fn create_collection_handler(
     user: AuthUser,
     Json(input): Json<CreateCollectionInput>,
 ) -> Result<(StatusCode, Json<Collection>), ApiError> {
-    require_admin(&state, &user).await?;
+    let admin = require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    let collection = create_collection(pool, input).await?;
+    let collection = create_collection(pool, admin.id, input).await?;
     Ok((StatusCode::CREATED, Json(collection)))
 }
 
@@ -1878,11 +2494,10 @@ pub async fn get_collection_admin_handler(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
-) -> Result<Json<CollectionDetail>, ApiError> {
+) -> Result<Json<AdminCollectionDetail>, ApiError> {
     require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    let collection = get_collection(pool, id).await?;
-    Ok(Json(collection_detail(pool, collection).await?))
+    Ok(Json(get_admin_collection(pool, id).await?))
 }
 
 pub async fn update_collection_handler(
@@ -1891,9 +2506,9 @@ pub async fn update_collection_handler(
     Path(id): Path<Uuid>,
     Json(patch): Json<UpdateCollectionInput>,
 ) -> Result<Json<Collection>, ApiError> {
-    require_admin(&state, &user).await?;
+    let admin = require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    Ok(Json(update_collection(pool, id, patch).await?))
+    Ok(Json(update_collection(pool, admin.id, id, patch).await?))
 }
 
 pub async fn delete_collection_handler(
@@ -1901,10 +2516,22 @@ pub async fn delete_collection_handler(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&state, &user).await?;
+    let admin = require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    delete_collection(pool, id).await?;
+    delete_collection(pool, admin.id, id).await?;
     Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
+}
+
+pub async fn reorder_collections_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(input): Json<ReorderCollectionsInput>,
+) -> Result<Json<ReorderCollectionsResult>, ApiError> {
+    let admin = require_admin(&state, &user).await?;
+    let pool = state.require_pool()?;
+    Ok(Json(
+        reorder_collections(pool, admin.id, &input.ids).await?,
+    ))
 }
 
 pub async fn set_collection_products_handler(
@@ -1913,10 +2540,10 @@ pub async fn set_collection_products_handler(
     Path(id): Path<Uuid>,
     Json(input): Json<SetCollectionProductsInput>,
 ) -> Result<Json<CollectionDetail>, ApiError> {
-    require_admin(&state, &user).await?;
+    let admin = require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
     Ok(Json(
-        set_collection_products(pool, id, input.product_ids).await?,
+        set_collection_products(pool, admin.id, id, input.product_ids).await?,
     ))
 }
 
@@ -2652,7 +3279,7 @@ pub async fn build_home_feed(pool: &PgPool, now: DateTime<Utc>) -> Result<HomeFe
     // membership order).
     let feed_collections: Vec<Collection> = sqlx::query_as(&format!(
         "SELECT {COLLECTION_COLUMNS} FROM collections \
-         WHERE is_active ORDER BY position ASC, created_at ASC LIMIT $1"
+         WHERE is_active ORDER BY position ASC, created_at ASC, id ASC LIMIT $1"
     ))
     .bind(HOME_COLLECTION_LIMIT)
     .fetch_all(pool)
