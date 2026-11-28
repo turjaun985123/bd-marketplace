@@ -325,7 +325,18 @@ async fn adminbanners_window_bounds_clear_with_null() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "entirely-past end accepted: {patched}");
-    assert_eq!(patched["status"], "expired", "past end derives expired: {patched}");
+    // The PATCH response is the raw banner row (no derived
+    // status field — that lives on the list/detail views).
+    let (status, detail) = call(
+        &app,
+        Method::GET,
+        &format!("/v1/admin/banners/{id}"),
+        None,
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "detail of past-end banner: {detail}");
+    assert_eq!(detail["status"], "expired", "past end derives expired: {detail}");
     assert!(!feed_has(&app, &id).await, "expired banner leaves the feed");
     // Restore the stored end for the integrity checks below.
     let (status, patched) = call(
