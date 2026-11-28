@@ -1321,14 +1321,33 @@ pub struct UpdateBannerInput {
     pub position: Option<i32>,
     /// Tri-state (admin banners remake): absent keeps the
     /// stored bound, an explicit `null` clears it back to
-    /// unbounded, a value sets it — the double-Option
-    /// dialect of `categories::UpdateCategoryInput.parent_id`
-    /// and `product_images::ImagePlacementInput`.
-    #[serde(default)]
+    /// unbounded, a value sets it. A plain
+    /// `Option<Option<DateTime>>` can NOT express this —
+    /// serde maps an explicit `null` to the OUTER `None`,
+    /// indistinguishable from absent (CI round 1 of this
+    /// remake: a null clear read as "keep" and the no-op
+    /// guard 409'd) — so both bounds go through
+    /// [`double_option`], which wraps any present value,
+    /// null included.
+    #[serde(default, deserialize_with = "double_option")]
     pub starts_at: Option<Option<DateTime<Utc>>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "double_option")]
     pub ends_at: Option<Option<DateTime<Utc>>>,
     pub is_active: Option<bool>,
+}
+
+/// Tri-state field deserializer (admin banners remake):
+/// with `#[serde(default)]`, an ABSENT field stays `None`
+/// (keep), while any PRESENT field is wrapped in `Some` —
+/// so a present `null` arrives as `Some(None)` (clear) and
+/// a present value as `Some(Some(v))` (set). Plain nested
+/// `Option` deserialization collapses the first two cases.
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Option::deserialize(deserializer).map(Some)
 }
 
 /// The admin banner-list query (admin banners remake): the
