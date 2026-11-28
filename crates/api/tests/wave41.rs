@@ -317,7 +317,17 @@ async fn drive_return_to_refund_done(
     assert_eq!(status, StatusCode::OK, "receive return: {received}");
     assert_eq!(received["refund_status"], "pending");
     let uri = format!("/v1/admin/return-requests/{return_id}/refund-done");
-    let (status, done) = call(app, Method::POST, &uri, None, Some(admin)).await;
+    // Admin returns remake: refund-done records the
+    // off-platform payment reference (every refund driven
+    // through this helper is > 0 cash, so one is required).
+    let (status, done) = call(
+        app,
+        Method::POST,
+        &uri,
+        Some(json!({ "payment_reference": "W41HI52REF" })),
+        Some(admin),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "refund done: {done}");
     assert_eq!(done["refund_status"], "done");
     received

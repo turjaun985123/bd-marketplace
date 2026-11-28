@@ -2109,6 +2109,15 @@ pub fn build_app(state: AppState) -> Router {
             "/v1/admin/shipments/:id/refresh",
             post(admin::refresh_shipment_handler),
         )
+        // Admin returns remake: the stranded-advance queue
+        // (read-only) lives at a TOP-LEVEL path — axum 0.7
+        // forbids a static segment beside `:id` under
+        // /v1/admin/return-requests (the follows/suggested
+        // and gift-card-stats precedent).
+        .route(
+            "/v1/admin/stranded-advances",
+            get(admin::list_stranded_advances_handler),
+        )
         .route("/v1/admin/payouts", get(admin::list_payouts_handler))
         .route(
             "/v1/admin/payouts/:id",
@@ -2209,6 +2218,10 @@ pub fn build_app(state: AppState) -> Router {
         .route(
             "/v1/admin/return-requests",
             get(returns::list_admin_return_requests_handler),
+        )
+        .route(
+            "/v1/admin/return-requests/:id",
+            get(returns::get_admin_return_request_handler),
         )
         .route(
             "/v1/admin/return-requests/:id/refund-done",

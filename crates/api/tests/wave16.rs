@@ -499,11 +499,32 @@ async fn wave16_tracking_and_returns_flow() {
     assert_eq!(queue["items"][0]["id"], return_id);
 
     let uri = format!("/v1/admin/return-requests/{return_id}/refund-done");
-    let (status, done) = call(&app, Method::POST, &uri, None, Some(&admin)).await;
+    // Admin returns remake: refund-done records the
+    // off-platform payment reference (this refund is
+    // 200_000 of cash, so a reference is required).
+    let (status, done) = call(
+        &app,
+        Method::POST,
+        &uri,
+        Some(json!({ "payment_reference": "BKASH16REF01" })),
+        Some(&admin),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "refund done: {done}");
     assert_eq!(done["refund_status"], "done");
+    assert_eq!(done["refund_reference"], "BKASH16REF01");
 
-    let (status, body) = call(&app, Method::POST, &uri, None, Some(&admin)).await;
+    // The repeat call carries a valid reference too, so the
+    // 409 is the legality answer (already done), not a
+    // missing-reference 400.
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        &uri,
+        Some(json!({ "payment_reference": "BKASH16REF02" })),
+        Some(&admin),
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT, "refund done twice: {body}");
 
     // 10. Reject path: a second delivered order, a return the

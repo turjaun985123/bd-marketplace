@@ -4418,6 +4418,48 @@ struct ShipmentStrandedRow {
     advance_paid_poisha: i64,
 }
 
+/// THE stranded-advance aggregate — the single definition
+/// of the population, shared by the shipments summary and
+/// the admin returns surface's stranded queue (admin
+/// returns remake). One definition, two views: any change
+/// to what "stranded" means lands here, and both surfaces
+/// move together (the returns tests cross-pin the two).
+pub async fn stranded_advance_summary(
+    pool: &PgPool,
+) -> Result<AdminShipmentAdvanceStranded, ApiError> {
+    let row: ShipmentStrandedRow = sqlx::query_as(
+        "SELECT \
+           (SELECT COUNT(*) FROM shipments sh \
+              JOIN sub_orders so ON so.id = sh.sub_order_id \
+              JOIN orders o ON o.id = so.order_id \
+            WHERE sh.status = 'returned' AND o.advance_paid_poisha > 0 \
+              AND NOT EXISTS (SELECT 1 FROM return_requests rr \
+                              WHERE rr.sub_order_id = so.id)) AS shipments, \
+           (SELECT COUNT(*) FROM orders o \
+            WHERE o.advance_paid_poisha > 0 AND EXISTS \
+              (SELECT 1 FROM shipments sh \
+                 JOIN sub_orders so ON so.id = sh.sub_order_id \
+               WHERE so.order_id = o.id AND sh.status = 'returned' \
+                 AND NOT EXISTS (SELECT 1 FROM return_requests rr \
+                                 WHERE rr.sub_order_id = so.id))) AS orders, \
+           (SELECT COALESCE(SUM(o.advance_paid_poisha), 0)::bigint FROM orders o \
+            WHERE o.advance_paid_poisha > 0 AND EXISTS \
+              (SELECT 1 FROM shipments sh \
+                 JOIN sub_orders so ON so.id = sh.sub_order_id \
+               WHERE so.order_id = o.id AND sh.status = 'returned' \
+                 AND NOT EXISTS (SELECT 1 FROM return_requests rr \
+                                 WHERE rr.sub_order_id = so.id))) AS advance_paid_poisha",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("summarise stranded advances", e))?;
+    Ok(AdminShipmentAdvanceStranded {
+        shipments: row.shipments,
+        orders: row.orders,
+        advance_paid_poisha: row.advance_paid_poisha,
+    })
+}
+
 /// One `(courier, manual_courier_name)` group of the
 /// per-courier rollup.
 #[derive(FromRow)]
@@ -4558,32 +4600,9 @@ async fn shipment_summary(
     .await
     .map_err(|e| ApiError::internal("summarise admin shipments", e))?;
 
-    let stranded: ShipmentStrandedRow = sqlx::query_as(
-        "SELECT \
-           (SELECT COUNT(*) FROM shipments sh \
-              JOIN sub_orders so ON so.id = sh.sub_order_id \
-              JOIN orders o ON o.id = so.order_id \
-            WHERE sh.status = 'returned' AND o.advance_paid_poisha > 0 \
-              AND NOT EXISTS (SELECT 1 FROM return_requests rr \
-                              WHERE rr.sub_order_id = so.id)) AS shipments, \
-           (SELECT COUNT(*) FROM orders o \
-            WHERE o.advance_paid_poisha > 0 AND EXISTS \
-              (SELECT 1 FROM shipments sh \
-                 JOIN sub_orders so ON so.id = sh.sub_order_id \
-               WHERE so.order_id = o.id AND sh.status = 'returned' \
-                 AND NOT EXISTS (SELECT 1 FROM return_requests rr \
-                                 WHERE rr.sub_order_id = so.id))) AS orders, \
-           (SELECT COALESCE(SUM(o.advance_paid_poisha), 0)::bigint FROM orders o \
-            WHERE o.advance_paid_poisha > 0 AND EXISTS \
-              (SELECT 1 FROM shipments sh \
-                 JOIN sub_orders so ON so.id = sh.sub_order_id \
-               WHERE so.order_id = o.id AND sh.status = 'returned' \
-                 AND NOT EXISTS (SELECT 1 FROM return_requests rr \
-                                 WHERE rr.sub_order_id = so.id))) AS advance_paid_poisha",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|e| ApiError::internal("summarise stranded advances", e))?;
+    // The stranded aggregate is shared with the admin
+    // returns surface — one definition, two views.
+    let stranded = stranded_advance_summary(pool).await?;
 
     let groups: Vec<ShipmentCourierGroupRow> = sqlx::query_as(
         "SELECT courier, manual_courier_name, \
@@ -4682,11 +4701,7 @@ async fn shipment_summary(
         cod_created_poisha: row.cod_created,
         cod_partial_poisha: row.cod_partial,
         cod_unknown_poisha: row.cod_unknown,
-        advance_stranded: AdminShipmentAdvanceStranded {
-            shipments: stranded.shipments,
-            orders: stranded.orders,
-            advance_paid_poisha: stranded.advance_paid_poisha,
-        },
+        advance_stranded: stranded,
         couriers_dev_mode: config.dev_mode,
         couriers,
         aged_thresholds: *thresholds,
@@ -5306,4 +5321,173 @@ pub async fn refresh_shipment_handler(
 ) -> Result<Json<AdminShipmentRefresh>, ApiError> {
     let admin = require_admin(&state, &user).await?;
     Ok(Json(refresh_admin_shipment(&state, admin.id, id).await?))
+}
+
+// ---------------------------------------------------------------------------
+// Stranded advances (admin returns remake): the read-only
+// second view of the stranded population
+// ---------------------------------------------------------------------------
+
+/// One stranded ORDER (admin returns remake): an order
+/// whose buyer paid a COD advance, at least one of whose
+/// parcels came back by courier RTO, and none of whose
+/// returned parcels has a return request — the population
+/// with NO refund path anywhere (see
+/// [`AdminShipmentAdvanceStranded`]). ORDER-level on
+/// purpose: the advance is an order-level amount (the
+/// Wave 17 design has no per-sub-order advance), so the
+/// stranded money is stated per order, never split.
+#[derive(Debug, Serialize)]
+pub struct AdminStrandedAdvance {
+    pub order_id: Uuid,
+    pub created_at: DateTime<Utc>,
+    /// cod (an advance exists only on COD orders today).
+    pub payment_method: String,
+    pub payment_status: String,
+    pub advance_required_poisha: i64,
+    /// The money actually collected and now stranded.
+    pub advance_paid_poisha: i64,
+    pub grand_total_poisha: i64,
+    /// The recipient name from the order (the shipments
+    /// list precedent: admin-only surface, name is context,
+    /// the phone stays masked).
+    pub delivery_name: String,
+    pub buyer_phone_masked: String,
+    /// How many of this order's parcels are stranded
+    /// (returned AND without a return request) — counted
+    /// per parcel under the SAME predicate as the summary,
+    /// so the per-order counts sum to `summary.shipments`.
+    pub stranded_shipments: i64,
+    /// The stores whose parcels are stranded on this
+    /// order.
+    pub store_slugs: Vec<String>,
+    /// When the oldest stranded parcel reached `returned`
+    /// — the status-since instant (the latest event at the
+    /// current status), falling back to the shipment's
+    /// creation where no event was recorded; the fallback
+    /// can overstate the age and the UI says so.
+    pub oldest_returned_at: DateTime<Utc>,
+    /// Seconds since `oldest_returned_at`.
+    pub oldest_age_secs: i64,
+}
+
+/// The stranded queue envelope: `summary` is the shared
+/// [`stranded_advance_summary`] aggregate (the shipments
+/// summary's own block), `total` is its order count.
+#[derive(Debug, Serialize)]
+pub struct AdminStrandedAdvanceList {
+    pub items: Vec<AdminStrandedAdvance>,
+    pub total: i64,
+    pub page: i64,
+    pub limit: i64,
+    pub summary: AdminShipmentAdvanceStranded,
+}
+
+#[derive(FromRow)]
+struct StrandedAdvanceRow {
+    order_id: Uuid,
+    created_at: DateTime<Utc>,
+    payment_method: String,
+    payment_status: String,
+    advance_required_poisha: i64,
+    advance_paid_poisha: i64,
+    grand_total_poisha: i64,
+    delivery_name: String,
+    buyer_phone: String,
+    stranded_shipments: i64,
+    store_slugs: Vec<String>,
+    oldest_returned_at: DateTime<Utc>,
+}
+
+/// List the stranded orders, longest-stranded first
+/// (admin returns remake). READ-ONLY by design: there is
+/// deliberately no action on these rows — creating the
+/// refund obligation is an owner decision (see the README
+/// open-decision note). The per-row predicate is the
+/// summary's own, applied per parcel: an order appears
+/// once, its `stranded_shipments` counts only parcels
+/// that are individually returned-and-requestless, so a
+/// mixed order (one parcel RTO-stranded, a sibling with
+/// a buyer return) still sums exactly to the summary.
+pub async fn list_stranded_advances(
+    pool: &PgPool,
+    page: Option<i64>,
+    limit: Option<i64>,
+) -> Result<AdminStrandedAdvanceList, ApiError> {
+    let (page, limit) = clamp_pagination(page, limit);
+    let offset = (page - 1) * limit;
+    let summary = stranded_advance_summary(pool).await?;
+
+    let rows: Vec<StrandedAdvanceRow> = sqlx::query_as(
+        "SELECT o.id AS order_id, o.created_at, o.payment_method, \
+           o.payment_status, o.advance_required_poisha, \
+           o.advance_paid_poisha, o.grand_total_poisha, \
+           o.delivery_name, u.phone AS buyer_phone, \
+           COUNT(*)::bigint AS stranded_shipments, \
+           ARRAY_AGG(DISTINCT st.slug) AS store_slugs, \
+           MIN(COALESCE((SELECT MAX(e.created_at) FROM shipment_events e \
+                          WHERE e.shipment_id = sh.id AND e.status = sh.status), \
+                        sh.created_at)) AS oldest_returned_at \
+         FROM orders o \
+         JOIN users u ON u.id = o.buyer_user_id \
+         JOIN sub_orders so ON so.order_id = o.id \
+         JOIN shipments sh ON sh.sub_order_id = so.id \
+         JOIN stores st ON st.id = so.store_id \
+         WHERE o.advance_paid_poisha > 0 AND sh.status = 'returned' \
+           AND NOT EXISTS (SELECT 1 FROM return_requests rr \
+                           WHERE rr.sub_order_id = so.id) \
+         GROUP BY o.id, u.phone \
+         ORDER BY oldest_returned_at ASC, o.id ASC \
+         LIMIT $1 OFFSET $2",
+    )
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("list stranded advances", e))?;
+
+    let now = Utc::now();
+    let items = rows
+        .into_iter()
+        .map(|row| AdminStrandedAdvance {
+            order_id: row.order_id,
+            created_at: row.created_at,
+            payment_method: row.payment_method,
+            payment_status: row.payment_status,
+            advance_required_poisha: row.advance_required_poisha,
+            advance_paid_poisha: row.advance_paid_poisha,
+            grand_total_poisha: row.grand_total_poisha,
+            delivery_name: row.delivery_name,
+            buyer_phone_masked: mask_phone(&row.buyer_phone),
+            stranded_shipments: row.stranded_shipments,
+            store_slugs: row.store_slugs,
+            oldest_returned_at: row.oldest_returned_at,
+            oldest_age_secs: (now - row.oldest_returned_at).num_seconds().max(0),
+        })
+        .collect();
+    Ok(AdminStrandedAdvanceList {
+        items,
+        total: summary.orders,
+        page,
+        limit,
+        summary,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct AdminStrandedQuery {
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+pub async fn list_stranded_advances_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(query): Query<AdminStrandedQuery>,
+) -> Result<Json<AdminStrandedAdvanceList>, ApiError> {
+    require_admin(&state, &user).await?;
+    let pool = state.require_pool()?;
+    Ok(Json(
+        list_stranded_advances(pool, query.page, query.limit).await?,
+    ))
 }

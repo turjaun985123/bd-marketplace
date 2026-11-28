@@ -3750,6 +3750,35 @@ pub fn validate_coupon_list_sort(sort: Option<&str>) -> Result<CouponSort, &'sta
     }
 }
 
+/// The admin return queue's sort orders (admin returns
+/// remake). `Newest` is the default archive order; the
+/// refund sorts work the money queue by size. `refund_poisha`
+/// is NULL until a return is received, so both refund sorts
+/// place NULLs last in the API layer — an un-refunded row
+/// must never outrank a real refund. The API layer maps each
+/// variant to a fixed ORDER BY fragment — user input never
+/// reaches the SQL text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturnSort {
+    Newest,
+    Oldest,
+    RefundDesc,
+    RefundAsc,
+}
+
+/// Validate an admin return-list `sort` parameter (admin
+/// returns remake): absent means [`ReturnSort::Newest`]; an
+/// unknown value is an error naming the allowed set.
+pub fn validate_return_list_sort(sort: Option<&str>) -> Result<ReturnSort, &'static str> {
+    match sort {
+        None | Some("newest") => Ok(ReturnSort::Newest),
+        Some("oldest") => Ok(ReturnSort::Oldest),
+        Some("refund_desc") => Ok(ReturnSort::RefundDesc),
+        Some("refund_asc") => Ok(ReturnSort::RefundAsc),
+        Some(_) => Err("sort must be one of: newest, oldest, refund_desc, refund_asc"),
+    }
+}
+
 /// The admin shipment queue's sort orders (admin shipments
 /// remake). `Newest` is the default archive order;
 /// `StaleFirst` is the poller's own order (oldest
@@ -4876,6 +4905,18 @@ pub const NOTIFICATION_COUPON_DEACTIVATED: &str = "coupon_deactivated";
 /// takes none (the store-reactivation split).
 pub const NOTIFICATION_COUPON_REACTIVATED: &str = "coupon_reactivated";
 pub const NOTIFICATION_RETURN_UPDATE: &str = "return_update";
+/// Admin returns remake: an admin recorded the buyer's
+/// off-platform refund as done. A SEPARATE kind from
+/// `return_update` (whose render keys off a lifecycle
+/// `status`): this one is the money-completion fact, and
+/// its body carries the recorded payment reference — the
+/// only proof tying the message to a real transfer (the
+/// `payout_paid` pattern). Enqueued ONLY when cash
+/// actually moved (refund amount > 0); a zero-cash
+/// completion (the whole refund was restored to a gift
+/// card at receipt) sends nothing — the receipt-time
+/// `return_update` already told the buyer that story.
+pub const NOTIFICATION_RETURN_REFUND_DONE: &str = "return_refund_done";
 /// Wave 54: a store a user follows published a new product;
 /// the notice goes to each follower (see the API's
 /// `notices` fan-out), one row per follower per product.
@@ -5203,6 +5244,30 @@ pub fn render_body(kind: &str, vars: &NotificationVars) -> String {
                 vars.status
             ),
         },
+        NOTIFICATION_RETURN_REFUND_DONE => {
+            // Record-only honesty (the `payout_paid`
+            // pattern): the platform refunded OFF-platform
+            // (bKash / cash — no gateway refund API is
+            // wired) and recorded it; the wording claims
+            // exactly that and never implies a gateway or
+            // automatic refund. The reference rides along
+            // when one was recorded, so the buyer can match
+            // the credit against their wallet history.
+            let reference = if vars.payment_reference.is_empty() {
+                String::new()
+            } else {
+                format!(" রেফারেন্স: {}।", vars.payment_reference)
+            };
+            match vars.amount_poisha {
+                Some(amount) => format!(
+                    "BD Marketplace: আপনার রিটার্নের রিফান্ড {} পাঠানো হয়েছে ({store}, অর্ডার #{short})।{reference}",
+                    format_taka(amount)
+                ),
+                None => format!(
+                    "BD Marketplace: আপনার রিটার্নের রিফান্ড সম্পন্ন হয়েছে ({store}, অর্ডার #{short})।{reference}"
+                ),
+            }
+        }
         NOTIFICATION_STORE_NEW_PRODUCT => {
             if vars.product_title.is_empty() {
                 format!("BD Marketplace: {store} নতুন পণ্য যোগ করেছে। স্টোরটি ঘুরে দেখুন!")
@@ -12890,6 +12955,29 @@ mod tests {
     }
 
     #[test]
+    fn return_list_sort_rules() {
+        assert_eq!(validate_return_list_sort(None), Ok(ReturnSort::Newest));
+        assert_eq!(
+            validate_return_list_sort(Some("newest")),
+            Ok(ReturnSort::Newest)
+        );
+        assert_eq!(
+            validate_return_list_sort(Some("oldest")),
+            Ok(ReturnSort::Oldest)
+        );
+        assert_eq!(
+            validate_return_list_sort(Some("refund_desc")),
+            Ok(ReturnSort::RefundDesc)
+        );
+        assert_eq!(
+            validate_return_list_sort(Some("refund_asc")),
+            Ok(ReturnSort::RefundAsc)
+        );
+        let err = validate_return_list_sort(Some("bogus")).expect_err("bogus sort");
+        assert!(err.contains("newest, oldest, refund_desc, refund_asc"), "{err}");
+    }
+
+    #[test]
     fn return_request_eligibility_and_transitions() {
         // Only a delivered sub-order can be returned by the buyer.
         assert!(can_request_return("delivered"));
@@ -13793,6 +13881,19 @@ mod tests {
         return_vars.status = "received".to_string();
         let received = render_body(NOTIFICATION_RETURN_UPDATE, &return_vars);
         assert!(received.contains("রিফান্ড ৳2060"), "{received}");
+
+        // Admin returns remake: the refund-done body carries
+        // the amount and, when recorded, the payment
+        // reference — and claims only an off-platform
+        // recorded refund.
+        let mut refund_vars = vars.clone();
+        refund_vars.payment_reference = "BKASH-RF-7788".to_string();
+        let refund_done = render_body(NOTIFICATION_RETURN_REFUND_DONE, &refund_vars);
+        assert!(refund_done.contains("রিফান্ড ৳2060 পাঠানো হয়েছে"), "{refund_done}");
+        assert!(refund_done.contains("রেফারেন্স: BKASH-RF-7788"), "{refund_done}");
+        let refund_no_ref = render_body(NOTIFICATION_RETURN_REFUND_DONE, &vars);
+        assert!(refund_no_ref.contains("রিফান্ড ৳2060 পাঠানো হয়েছে"), "{refund_no_ref}");
+        assert!(!refund_no_ref.contains("রেফারেন্স:"), "{refund_no_ref}");
 
         // Unknown kinds still render a body.
         let other = render_body("some_future_kind", &vars);

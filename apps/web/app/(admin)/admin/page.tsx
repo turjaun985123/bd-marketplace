@@ -406,7 +406,7 @@ function AttentionQueue({ metrics }: { metrics: AdminMetrics }) {
       label: "রিটার্নের সিদ্ধান্ত বাকি — Return decisions",
       count: metrics.open_returns,
       tone: "accent",
-      href: "/admin/returns",
+      href: "/admin/returns?queue=awaiting_decision",
       meta: "অনুরোধ বা অনুমোদিত — সিদ্ধান্ত বাকি",
     });
   }
@@ -416,7 +416,7 @@ function AttentionQueue({ metrics }: { metrics: AdminMetrics }) {
       label: "রিফান্ড সম্পন্ন করা বাকি — Refunds to complete",
       count: metrics.refunds_pending.count,
       tone: "danger",
-      href: "/admin/returns",
+      href: "/admin/returns?queue=awaiting_refund",
       meta: <PriceTag amountPoisha={metrics.refunds_pending.amount_poisha} />,
     });
   }

@@ -210,6 +210,64 @@ pub async fn enqueue_return_notice(
     Ok(())
 }
 
+/// Queue the `return_refund_done` notice (admin returns
+/// remake) for a return whose off-platform refund an
+/// admin has just recorded as done — call INSIDE the
+/// refund-done transaction, after the update, and ONLY
+/// when cash actually moved (refund amount > 0): a
+/// zero-cash completion restored everything to a gift
+/// card at receipt time and the receipt's `return_update`
+/// already told that story. A sibling of
+/// [`enqueue_return_notice`] rather than a reuse: the
+/// kind is different (the render keys off amount +
+/// reference, not a lifecycle status), and the recorded
+/// reference rides the payload so the buyer can match
+/// the credit — the `payout_paid` pattern.
+pub async fn enqueue_return_refund_notice(
+    conn: &mut PgConnection,
+    return_id: Uuid,
+    payment_reference: Option<&str>,
+) -> Result<(), ApiError> {
+    #[derive(FromRow)]
+    struct ReturnRefundNoticeRow {
+        buyer_id: Uuid,
+        buyer_phone: String,
+        order_id: Uuid,
+        store_name: String,
+        refund_poisha: Option<i64>,
+    }
+    let row: ReturnRefundNoticeRow = sqlx::query_as(
+        "SELECT rr.buyer_id, u.phone AS buyer_phone, rr.order_id, \
+         s.name AS store_name, rr.refund_poisha \
+         FROM return_requests rr \
+         JOIN users u ON u.id = rr.buyer_id \
+         JOIN stores s ON s.id = rr.store_id \
+         WHERE rr.id = $1",
+    )
+    .bind(return_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| ApiError::internal("load return refund notice recipient", e))?;
+    let mut payload = json!({
+        "order_id": row.order_id.to_string(),
+        "store_name": row.store_name,
+        "amount_poisha": row.refund_poisha,
+    });
+    if let Some(reference) = payment_reference {
+        payload["payment_reference"] = json!(reference);
+    }
+    notify::enqueue(
+        &mut *conn,
+        row.buyer_id,
+        &row.buyer_phone,
+        domain::NOTIFICATION_RETURN_REFUND_DONE,
+        &payload,
+    )
+    .await
+    .map_err(|e| ApiError::internal("enqueue return refund notification", e))?;
+    Ok(())
+}
+
 /// Queue the `store_new_product` notice (Wave 54) for
 /// EVERY follower of the product's store: one outbox row
 /// per follower, each at the follower's account phone,

@@ -4970,6 +4970,150 @@ every admin mutation to the remake canon:
   in-flight checkout with the shared rejection reason —
   the page's dialog copy says exactly that.
 
+**Admin returns remake (2026-11-28, the ninth surface of
+the admin remake program; 20 analysis agents):** the
+returns surface was a Wave 16-era 150-line table over a
+refund-done that recorded NOTHING — no reference, no
+actor, no timestamp of its own (the payouts surface's
+pre-remake hole, exactly) — and a list that ran a per-row
+loader (an N+1) with no summary, no detail and no age for
+a pending refund. The remake rebuilds the queue and
+brings refund-done to the mark-paid canon:
+
+- **Refund-done records the refund.** The endpoint now
+  takes the off-platform payment reference and REQUIRES
+  it whenever cash actually moved (stored refund > 0): a
+  provided reference is validated by the shared domain
+  validator (`validate_payment_reference`) before the
+  transaction opens; a missing one on a cash refund is a
+  400 with nothing written, checked INSIDE the
+  transaction after the pending legality check, so a
+  repeat call on a done refund is always the 409, never a
+  400. A zero-cash completion — the whole refund was
+  restored to a gift card at receipt, so no cash moves at
+  done time — needs no reference (demanding one would
+  force fabrication); one provided anyway is stored. The
+  row is stamped with the moment and the acting admin
+  (migration 0082), the `return.refund_done` audit detail
+  now carries `{from, to, refund_reference,
+  refund_poisha}`, and the buyer is told in the same
+  transaction (new notice kind `return_refund_done`,
+  amount + reference, `payout_paid` style — record-only
+  wording: the platform refunded off-platform, never a
+  gateway claim). No notice fires for a zero-cash
+  completion.
+- **The Wave 41 settlement runs unconditionally.** The
+  pre-remake code called `settle_payment_refund` only
+  when the refund was > 0, so a fully gift-card-funded
+  order's final refund-done never ran the completion
+  count and its payment stayed `paid` forever. The count
+  is the Wave 41 rule — every sub-order's refund recorded
+  done — and a zero amount now accumulates as zero and
+  can complete it.
+- **Receipt is stamped too.** `mark_return_received` now
+  writes `received_at` and the ACTING user (the owner, or
+  a `manage_orders` member — never assumed to be the
+  owner) in its existing transaction. That stamp is the
+  honest start of the refund-pending age: the queue's
+  summary ages pending refunds from receipt, and
+  pre-remake receipts — which have no stamp and no honest
+  source for one (seller receipts were never audited;
+  migration 0082 backfills only the refund-done stamps,
+  exactly, from the Wave 28 audit pivot) — are counted as
+  `unknown_age_count`, never aged from the request's
+  creation (which would bill the buyer's shipping time to
+  the platform).
+- **The queue is a purpose-built admin shape.** The list
+  returns an admin row (masked account phone, store name,
+  the 0082 stamps, the refund reference) assembled
+  set-wise — seller/buyer views are byte-unchanged, so
+  admin-only fields cannot leak into them — with
+  fail-closed filters (status, refund_status, store,
+  queue), phone-discipline search (exact phone in any
+  typed form, id prefixes, LIKE-escaped text), and
+  domain-validated sorts (refund sorts place NULL refunds
+  last). Two queues mirror the overview metrics
+  populations exactly: `awaiting_decision` (requested +
+  approved = `open_returns`) and `awaiting_refund`
+  (received + refund pending = `refunds_pending`, struct
+  included), and the summary is whole-queue by
+  construction — it takes only the pool. A new detail
+  endpoint adds the full delivery block (detail-only; the
+  account phone stays masked even there), the money
+  breakdown from the sub-order's stored snapshots, the
+  gift-card amount restored at receipt read from the
+  card's ledger, the latest paid/refunded payment row
+  (absent for pure COD), the linked shipment, and the
+  audit history. Store earnings context is deliberately
+  NOT on the detail: a buyer refund has no earnings gate.
+- **Deliberately NOT implemented:** any change to the
+  buyer/seller flow (no defect the admin surface depends
+  on was proven); a `refund_method` field (no
+  refund-disbursement taxonomy exists — the mark-paid
+  canon is reference-only); restock idempotency in the
+  shared helper (sequential double-restock is impossible
+  — the two paths out of `shipped`/`delivered` are
+  lifecycle-exclusive — but CONCURRENT shipment refreshes
+  can double-apply a transition, audit HI-49: that fix
+  belongs to the shared shipments core, not this
+  surface); the adjacent never-restock gaps the analysis
+  found on other surfaces (a seller PATCH straight to
+  `returned` restocks nothing; a `partial_delivered`
+  RTO restocks the full sub-order; a parcel physically
+  returned after a REJECTED buyer return can never be
+  re-requested — `UNIQUE(sub_order_id)` plus a terminal
+  rejection); a seller notice on refund-done (the seller
+  already had the receipt-time story; the money fact is
+  the buyer's).
+
+**Open decision — RTO refunds (NOT implemented; owner
+ruling required).** A buyer who paid a COD advance (or
+prepaid online) whose parcel returns by courier RTO has
+NO refund path anywhere: buyer return requests require a
+`delivered` sub-order, cancel paths 409 on advance-paid
+orders, and no `return_requests` row can exist for an RTO
+sub-order. The shipments and returns surfaces expose the
+population read-only (one shared definition:
+`admin::stranded_advance_summary` — orders with
+`advance_paid_poisha > 0`, a shipment `returned`, and no
+return request; the returns page renders it as its own
+queue at `GET /v1/admin/stranded-advances` with NO
+actions). The analysis produced a complete design —
+an `rto_refunds` ledger (one row per sub-order, UNIQUE
+backstop), a derived "owed" state (the stranded
+predicate itself; the record is written only when the
+refund is done), `POST
+/v1/admin/shipments/:id/rto-refund-done` with a required
+payment reference, order-level advance math (the advance
+is a pro-rata slice of the payable grand total with no
+per-sub-order split: refund = advance paid minus what
+the delivered sub-orders retain), per-sub-order prepaid
+math from the snapshots with gift-card/loyalty slices
+restored to card/points rather than paid as cash, a
+generalized payment settlement (advance refunds
+accumulate on the advance payment row and never flip the
+COD order to `refunded`; prepaid refunds fold into the
+Wave 41 accumulation), one audit row and a buyer notice
+— but creating the obligation awaits the owner's answers
+to: (Q0) does the population include fully prepaid
+orders (the shipped definition counts advances only)?
+(Q1) who bears any courier return charge — platform,
+seller, or buyer (deducted)? No return-charge concept
+exists in the schema today. (Q2) is a prepaid RTO's
+delivery charge refunded (buyer-return canon says
+delivery is never refunded, but that rule was written
+for a buyer who received goods)? (Q3) record-only
+off-platform (the refund-done pattern) or gateway
+refund — every adapter's `refund()` errors today and no
+merchant credentials exist, so a gateway ruling blocks
+on credentials, not design. (Q4) on a partial RTO, is
+the advance refunded in full, pro-rata, or only when
+every sub-order has resolved? (Q5) does fault matter
+(buyer refusal vs courier failure vs seller error)?
+(Q6) is the payment reference required, as designed?
+Until then the stranded money is surfaced, counted and
+aged — and not moved.
+
 **Settings override precedence:** a row in `platform_settings`
 (migration 0013) beats the startup value, which beats the
 built-in default — for commission: setting > `COMMISSION_RATE_BPS`

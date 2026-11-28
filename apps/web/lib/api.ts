@@ -6373,6 +6373,166 @@ export interface SellerReturnRequestList {
   limit: number;
 }
 
+/**
+ * A return request as the ADMIN queue sees it (admin returns
+ * remake): a purpose-built row — NOT the seller view. It adds
+ * the store name and the receipt / refund-completion stamps;
+ * the admin-only fields (refund reference, admin actor) live
+ * only here and in the detail, never in seller payloads.
+ */
+export interface AdminReturnRequest {
+  id: string;
+  sub_order_id: string;
+  order_id: string;
+  buyer_id: string;
+  /** The buyer's account phone, masked — the list canon. */
+  buyer_phone_masked: string;
+  store_id: string;
+  store_slug: string;
+  store_name: string;
+  reason: string;
+  /** requested | approved | rejected | received */
+  status: string;
+  refund_poisha: number | null;
+  /** none | pending | done */
+  refund_status: string;
+  seller_note: string | null;
+  created_at: string;
+  decided_at: string | null;
+  /** When the seller received the goods; null for pre-remake receipts. */
+  received_at: string | null;
+  received_by_user_id: string | null;
+  refund_done_at: string | null;
+  refund_done_by_user_id: string | null;
+  refund_reference: string | null;
+  items: ReturnItemSummary[];
+}
+
+export interface AdminReturnStatusCounts {
+  requested: number;
+  approved: number;
+  rejected: number;
+  received: number;
+}
+
+export interface AdminReturnRefundStatusCounts {
+  none: number;
+  pending: number;
+  done: number;
+}
+
+/** Refund-pending age, from receipt (migration 0082). */
+export interface AdminReturnPendingAge {
+  oldest_age_secs: number | null;
+  over_24h: number;
+  over_72h: number;
+  unknown_age_count: number;
+}
+
+/** The stranded-advance aggregate — the shipments summary's own block. */
+export interface AdminAdvanceStranded {
+  shipments: number;
+  orders: number;
+  advance_paid_poisha: number;
+}
+
+/** Whole-queue summary: never shaped by the list filters. */
+export interface AdminReturnSummary {
+  total: number;
+  by_status: AdminReturnStatusCounts;
+  by_refund_status: AdminReturnRefundStatusCounts;
+  /** requested + approved — the overview metrics population. */
+  open_returns: number;
+  /** received + refund pending — the overview metrics population. */
+  refunds_pending: { count: number; amount_poisha: number };
+  refunds_done_amount_poisha: number;
+  pending_age: AdminReturnPendingAge;
+  advance_stranded: AdminAdvanceStranded;
+}
+
+export interface AdminReturnList {
+  items: AdminReturnRequest[];
+  total: number;
+  page: number;
+  limit: number;
+  summary: AdminReturnSummary;
+}
+
+/** The sub-order's money, from stored snapshots only. */
+export interface AdminReturnMoney {
+  goods_subtotal_poisha: number;
+  discount_poisha: number;
+  gift_card_discount_poisha: number;
+  /** Restored to the gift card at receipt, read from the card ledger. */
+  gift_card_restored_poisha: number;
+  loyalty_discount_poisha: number;
+  /** Never refunded — shown so the refund basis is fully visible. */
+  delivery_charge_poisha: number;
+  commission_poisha: number;
+  seller_payout_poisha: number;
+}
+
+export interface AdminReturnPayment {
+  method: string;
+  /** paid | refunded */
+  status: string;
+  amount_poisha: number;
+  refund_amount_poisha: number;
+  refunded_at: string | null;
+}
+
+export interface AdminReturnShipmentRef {
+  id: string;
+  courier: string;
+  manual_courier_name: string | null;
+  status: string;
+}
+
+/**
+ * The admin return detail: the queue row plus the full
+ * delivery block (detail only — the account phone stays
+ * masked even here), the snapshot money breakdown, the
+ * payment bookkeeping and the audit history.
+ */
+export interface AdminReturnDetail extends AdminReturnRequest {
+  delivery_name: string;
+  delivery_phone: string;
+  delivery_district: string | null;
+  order_note: string | null;
+  order_payment_status: string;
+  advance_paid_poisha: number;
+  money: AdminReturnMoney;
+  /** Null for a pure COD order — COD creates no payment row. */
+  payment: AdminReturnPayment | null;
+  shipment: AdminReturnShipmentRef | null;
+  audit_entries: AdminAuditEntry[];
+}
+
+/** One stranded order in the read-only RTO queue. */
+export interface AdminStrandedAdvance {
+  order_id: string;
+  created_at: string;
+  payment_method: string;
+  payment_status: string;
+  advance_required_poisha: number;
+  advance_paid_poisha: number;
+  grand_total_poisha: number;
+  delivery_name: string;
+  buyer_phone_masked: string;
+  stranded_shipments: number;
+  store_slugs: string[];
+  oldest_returned_at: string;
+  oldest_age_secs: number;
+}
+
+export interface AdminStrandedAdvanceList {
+  items: AdminStrandedAdvance[];
+  total: number;
+  page: number;
+  limit: number;
+  summary: AdminAdvanceStranded;
+}
+
 /** Bangla label for a return request status (display only). */
 export function returnStatusLabel(status: string): string {
   switch (status) {
@@ -6480,32 +6640,92 @@ export function markReturnReceived(
   );
 }
 
-/** GET /v1/admin/return-requests — every request; the refund queue filters refund_status=pending. */
+/**
+ * GET /v1/admin/return-requests — the admin returns queue
+ * (admin returns remake): fail-closed filters, domain sorts,
+ * and a whole-queue summary that never follows the filters.
+ * `queue` is awaiting_decision | awaiting_refund.
+ */
 export function listAdminReturnRequests(
   token: string,
-  params?: { refund_status?: string; page?: number; limit?: number }
-): Promise<SellerReturnRequestList> {
+  params?: {
+    status?: string;
+    refund_status?: string;
+    store_id?: string;
+    queue?: string;
+    q?: string;
+    sort?: string;
+    page?: number;
+    limit?: number;
+  }
+): Promise<AdminReturnList> {
   const search = new URLSearchParams();
+  if (params?.status) search.set("status", params.status);
   if (params?.refund_status) search.set("refund_status", params.refund_status);
+  if (params?.store_id) search.set("store_id", params.store_id);
+  if (params?.queue) search.set("queue", params.queue);
+  if (params?.q) search.set("q", params.q);
+  if (params?.sort) search.set("sort", params.sort);
   if (params?.page) search.set("page", String(params.page));
   if (params?.limit) search.set("limit", String(params.limit));
   const qs = search.toString();
   return call(`/v1/admin/return-requests${qs ? `?${qs}` : ""}`, { token });
 }
 
+/** GET /v1/admin/return-requests/{id} — the admin return detail. */
+export function getAdminReturnRequest(
+  token: string,
+  returnId: string
+): Promise<AdminReturnDetail> {
+  return call(
+    `/v1/admin/return-requests/${encodeURIComponent(returnId)}`,
+    { token }
+  );
+}
+
 /**
  * POST /v1/admin/return-requests/{id}/refund-done — record that
  * the platform refunded the buyer off-platform (bKash / cash).
- * Only a pending refund can be marked done; a second call is 409.
+ * Only a pending refund can be marked done; a second call is
+ * 409. A payment reference is REQUIRED when the refund moved
+ * cash (amount > 0) and optional for a zero-cash completion;
+ * the parameter stays optional at the transport layer — the
+ * server is the authority, and the page's dialog enforces it
+ * before sending.
  */
 export function markRefundDone(
   token: string,
-  returnId: string
-): Promise<SellerReturnRequest> {
+  returnId: string,
+  paymentReference?: string
+): Promise<AdminReturnRequest> {
   return call(
     `/v1/admin/return-requests/${encodeURIComponent(returnId)}/refund-done`,
-    { method: "POST", token }
+    {
+      method: "POST",
+      token,
+      body:
+        paymentReference !== undefined
+          ? { payment_reference: paymentReference }
+          : undefined,
+    }
   );
+}
+
+/**
+ * GET /v1/admin/stranded-advances — the read-only stranded
+ * queue: advance-paid orders whose parcels came back by
+ * courier RTO with no return request. NO actions exist on
+ * these rows; the refund path awaits the owner's decision.
+ */
+export function listStrandedAdvances(
+  token: string,
+  params?: { page?: number; limit?: number }
+): Promise<AdminStrandedAdvanceList> {
+  const search = new URLSearchParams();
+  if (params?.page) search.set("page", String(params.page));
+  if (params?.limit) search.set("limit", String(params.limit));
+  const qs = search.toString();
+  return call(`/v1/admin/stranded-advances${qs ? `?${qs}` : ""}`, { token });
 }
 
 // ---------------------------------------------------------------------------

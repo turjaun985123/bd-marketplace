@@ -49,6 +49,36 @@
 //! return) and the stored cash refund drops by the restored
 //! amount, so the buyer recovers the card-funded slice as
 //! card balance instead of cash and is never paid twice.
+//!
+//! Admin returns remake: the admin side of this module is
+//! rebuilt to the remake standard. The queue is a
+//! purpose-built admin row (masked account phone, store
+//! name, receipt/refund stamps from migration 0082)
+//! assembled set-wise with a whole-queue summary — the
+//! pre-remake list ran the per-row seller loader (an N+1)
+//! and carried no summary at all. Refund-done now follows
+//! the payouts mark-paid canon: it REQUIRES the
+//! off-platform payment reference whenever cash moved
+//! (refund amount > 0), stamps the acting admin and the
+//! moment on the row, writes the reference into the audit
+//! detail, and tells the buyer (`return_refund_done`, in
+//! the same transaction). A zero-cash completion (the
+//! whole refund was restored to a gift card at receipt)
+//! needs no reference — no cash moves at done time — and
+//! sends no notice. The Wave 41 settlement now runs
+//! UNCONDITIONALLY with the (possibly zero) amount: the
+//! pre-remake `refund > 0` gate meant a fully
+//! gift-card-funded order's final refund-done never ran
+//! the completion count, so its payment stayed `paid`
+//! forever even though every sub-order's refund was done.
+//! The stranded-RTO population (courier returns on
+//! advance-paid orders) is surfaced read-only on this
+//! surface via the shipments summary's own aggregate —
+//! see `admin::stranded_advance_summary` and the README
+//! open-decision note; creating that refund obligation
+//! awaits the owner's ruling and is NOT implemented here.
+
+use std::collections::HashMap;
 
 use axum::{
     extract::{Path, Query, State},
@@ -57,16 +87,19 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use domain::{
-    can_request_return, can_transition_return, compute_refund_poisha, mask_phone,
-    validate_return_reason,
+    bn_to_en_digits, can_request_return, can_transition_return, compute_refund_poisha, mask_phone,
+    normalize_bd_phone, search_like_pattern, validate_payment_reference,
+    validate_return_list_sort, validate_return_reason, ReturnSort,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::access::{accessible_store_ids, require_role, store_role_on};
-use crate::admin::require_admin;
-use crate::audit::record_admin_action;
+use crate::admin::{require_admin, stranded_advance_summary, AdminShipmentAdvanceStranded};
+use crate::audit::{list_audit_for_target, record_admin_action, AdminAuditEntry};
+use crate::metrics::RefundsPending;
 use crate::auth::AuthUser;
 use crate::orders::restock_sub_order_items;
 use crate::products::clamp_pagination;
@@ -576,12 +609,22 @@ pub async fn mark_return_received(
     )
     .await?;
     let refund_poisha = refund_poisha - gift_card_restored;
+    // Admin returns remake (migration 0082): stamp the
+    // receipt moment and the ACTING user — the owner, or a
+    // member with `manage_orders`; never assumed to be the
+    // owner. `received_at` is the honest start of the
+    // refund-pending age the admin queue reports (the
+    // request's creation time would count the buyer's
+    // shipping time as platform delay). `decided_at` keeps
+    // its meaning: the approve/reject moment only.
     sqlx::query(
         "UPDATE return_requests SET status = 'received', refund_poisha = $2, \
-         refund_status = 'pending' WHERE id = $1",
+         refund_status = 'pending', received_at = now(), received_by_user_id = $3 \
+         WHERE id = $1",
     )
     .bind(return_id)
     .bind(refund_poisha)
+    .bind(user.user_id)
     .execute(&mut *tx)
     .await
     .map_err(|e| ApiError::internal("mark return received", e))?;
@@ -618,85 +661,762 @@ pub async fn mark_return_received(
 }
 
 // ---------------------------------------------------------------------------
-// Admin: the refund queue
+// Admin: the returns queue (admin returns remake)
 // ---------------------------------------------------------------------------
 
-/// Every return request on the platform, newest first, with an
-/// optional refund-status filter — the admin refund queue reads
-/// it with `refund_status=pending`.
+/// A return request as the ADMIN queue sees it: the seller
+/// view's fields, plus the store's name, and the receipt /
+/// refund-completion stamps of migration 0082. A
+/// PURPOSE-BUILT shape, not the seller struct reused: the
+/// admin-only fields (the refund reference, the admin
+/// actor) must never leak into seller or buyer payloads,
+/// and the pre-remake admin list paid a per-row loader
+/// (an N+1) for a view that was never designed for it.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminReturnRequest {
+    pub id: Uuid,
+    pub sub_order_id: Uuid,
+    pub order_id: Uuid,
+    pub buyer_id: Uuid,
+    /// The buyer's ACCOUNT phone, masked — the list canon.
+    /// The full delivery phone exists only in the detail.
+    pub buyer_phone_masked: String,
+    pub store_id: Uuid,
+    pub store_slug: String,
+    pub store_name: String,
+    pub reason: String,
+    /// requested | approved | rejected | received
+    pub status: String,
+    pub refund_poisha: Option<i64>,
+    /// none | pending | done — the refund's own lifecycle.
+    pub refund_status: String,
+    pub seller_note: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub decided_at: Option<DateTime<Utc>>,
+    /// When the seller received the goods back, and the
+    /// user who marked it (owner or a `manage_orders`
+    /// member). NULL on pre-remake receipts — no honest
+    /// source exists (migration 0082) — and the queue's
+    /// age block reports those as unknown-age, never
+    /// guessed from `created_at`.
+    pub received_at: Option<DateTime<Utc>>,
+    pub received_by_user_id: Option<Uuid>,
+    /// When an admin recorded the refund done, which
+    /// admin, and the off-platform reference recorded.
+    pub refund_done_at: Option<DateTime<Utc>>,
+    pub refund_done_by_user_id: Option<Uuid>,
+    pub refund_reference: Option<String>,
+    pub items: Vec<ReturnItemSummary>,
+}
+
+/// Return counts by lifecycle status (whole queue).
+#[derive(Debug, Serialize)]
+pub struct AdminReturnStatusCounts {
+    pub requested: i64,
+    pub approved: i64,
+    pub rejected: i64,
+    pub received: i64,
+}
+
+/// Return counts by refund lifecycle (whole queue).
+#[derive(Debug, Serialize)]
+pub struct AdminReturnRefundStatusCounts {
+    pub none: i64,
+    pub pending: i64,
+    pub done: i64,
+}
+
+/// How long received-but-unrefunded returns have been
+/// waiting, aged from `received_at` (migration 0082) —
+/// the platform's own delay only. Pre-remake receipts
+/// have no `received_at`; they are counted in
+/// `unknown_age_count` and excluded from the age figures
+/// rather than aged from the request's creation (which
+/// would bill the buyer's shipping time to the platform).
+#[derive(Debug, Serialize)]
+pub struct AdminReturnPendingAge {
+    /// Seconds since the oldest KNOWN receipt in the
+    /// pending population; `None` when the population is
+    /// empty or every age is unknown.
+    pub oldest_age_secs: Option<i64>,
+    /// Pending longer than 24 hours (known ages only).
+    pub over_24h: i64,
+    /// Pending longer than 72 hours (known ages only).
+    pub over_72h: i64,
+    /// Pending rows whose age cannot be known (no
+    /// `received_at` — received before the remake).
+    pub unknown_age_count: i64,
+}
+
+/// The whole-queue summary for the admin returns list.
+/// Takes only the pool — filters are never parameters, so
+/// the summary structurally cannot become filter-shaped
+/// (the payouts/orders canon). `refunds_pending` and
+/// `open_returns` deliberately reuse the OVERVIEW metrics
+/// definitions (and the metrics struct), so the queue and
+/// the overview can never disagree about who is waiting;
+/// `advance_stranded` is the shipments summary's own
+/// aggregate, shared — one definition, two views.
+#[derive(Debug, Serialize)]
+pub struct AdminReturnSummary {
+    pub total: i64,
+    pub by_status: AdminReturnStatusCounts,
+    pub by_refund_status: AdminReturnRefundStatusCounts,
+    /// requested + approved (the metrics `open_returns`
+    /// population): decisions still owed by sellers.
+    pub open_returns: i64,
+    /// status = 'received' AND refund_status = 'pending'
+    /// (the metrics `refunds_pending` population, struct
+    /// included): refunds the platform owes buyers.
+    pub refunds_pending: RefundsPending,
+    /// SUM of the stored refund snapshots over
+    /// refund_status = 'done' — gross recorded refunds
+    /// (coupon redemptions are never reversed, so this is
+    /// a gross figure by construction).
+    pub refunds_done_amount_poisha: i64,
+    pub pending_age: AdminReturnPendingAge,
+    pub advance_stranded: AdminShipmentAdvanceStranded,
+}
+
+/// The admin returns list envelope: `total` is the
+/// FILTERED count; `summary` describes the whole queue.
+#[derive(Debug, Serialize)]
+pub struct AdminReturnList {
+    pub items: Vec<AdminReturnRequest>,
+    pub total: i64,
+    pub page: i64,
+    pub limit: i64,
+    pub summary: AdminReturnSummary,
+}
+
+/// The sub-order's money, from its stored snapshots ONLY
+/// (the returns canon: never recomputed from current
+/// product or coupon terms).
+#[derive(Debug, Serialize)]
+pub struct AdminReturnMoney {
+    pub goods_subtotal_poisha: i64,
+    pub discount_poisha: i64,
+    pub gift_card_discount_poisha: i64,
+    /// What receipt restored to the gift card, read from
+    /// the card's ledger (`return_restore` rows for this
+    /// sub-order) — the authoritative stored fact, not
+    /// inferred as basis minus stored refund.
+    pub gift_card_restored_poisha: i64,
+    pub loyalty_discount_poisha: i64,
+    /// The sub-order's delivery charge. Never refunded —
+    /// shown so the admin can see exactly what the refund
+    /// basis excludes.
+    pub delivery_charge_poisha: i64,
+    /// The commission snapshot (labelled a snapshot: a
+    /// received return drops the sub-order out of the
+    /// delivered-only earnings aggregates, it does not
+    /// rewrite this figure).
+    pub commission_poisha: i64,
+    pub seller_payout_poisha: i64,
+}
+
+/// The order's payment row as the refund bookkeeping sees
+/// it: the LATEST `paid`/`refunded` payment (the Wave 41
+/// settlement's own selection). `None` for a pure COD
+/// order — COD creates no payment row, and the detail
+/// says so by absence rather than inventing one.
+#[derive(Debug, Serialize)]
+pub struct AdminReturnPayment {
+    pub method: String,
+    /// paid | refunded
+    pub status: String,
+    pub amount_poisha: i64,
+    /// Accumulated recorded refunds (Wave 41 HI-52).
+    pub refund_amount_poisha: i64,
+    pub refunded_at: Option<DateTime<Utc>>,
+}
+
+/// The shipment linked to the return's sub-order, if one
+/// was booked (shipments.sub_order_id is unique).
+#[derive(Debug, Serialize)]
+pub struct AdminReturnShipmentRef {
+    pub id: Uuid,
+    pub courier: String,
+    pub manual_courier_name: Option<String>,
+    pub status: String,
+}
+
+/// The admin return detail: the queue row plus everything
+/// a refund decision needs that a list must not carry —
+/// the FULL delivery block (the orders-detail precedent;
+/// the account phone stays masked even here), the money
+/// breakdown from snapshots, the payment bookkeeping, the
+/// linked shipment, and the audit history. Store earnings
+/// context is deliberately NOT here: a buyer refund has
+/// no earnings gate, and showing a seller balance would
+/// imply a coverage check that does not exist.
+#[derive(Debug, Serialize)]
+pub struct AdminReturnDetail {
+    #[serde(flatten)]
+    pub request: AdminReturnRequest,
+    pub delivery_name: String,
+    /// The order's delivery phone IN FULL — detail only.
+    pub delivery_phone: String,
+    pub delivery_district: Option<String>,
+    pub order_note: Option<String>,
+    /// The parent order's payment status (placed orders:
+    /// pay_on_delivery | advance_pending | advance_paid |
+    /// paid | refunded …).
+    pub order_payment_status: String,
+    pub advance_paid_poisha: i64,
+    pub money: AdminReturnMoney,
+    pub payment: Option<AdminReturnPayment>,
+    pub shipment: Option<AdminReturnShipmentRef>,
+    pub audit_entries: Vec<AdminAuditEntry>,
+}
+
+#[derive(FromRow)]
+struct AdminReturnRequestRow {
+    id: Uuid,
+    sub_order_id: Uuid,
+    order_id: Uuid,
+    buyer_id: Uuid,
+    buyer_phone: String,
+    store_id: Uuid,
+    store_slug: String,
+    store_name: String,
+    reason: String,
+    status: String,
+    refund_poisha: Option<i64>,
+    refund_status: String,
+    seller_note: Option<String>,
+    created_at: DateTime<Utc>,
+    decided_at: Option<DateTime<Utc>>,
+    received_at: Option<DateTime<Utc>>,
+    received_by_user_id: Option<Uuid>,
+    refund_done_at: Option<DateTime<Utc>>,
+    refund_done_by_user_id: Option<Uuid>,
+    refund_reference: Option<String>,
+}
+
+const ADMIN_RETURN_COLUMNS: &str = "rr.id, rr.sub_order_id, rr.order_id, rr.buyer_id, \
+    u.phone AS buyer_phone, rr.store_id, s.slug AS store_slug, s.name AS store_name, \
+    rr.reason, rr.status, rr.refund_poisha, rr.refund_status, rr.seller_note, \
+    rr.created_at, rr.decided_at, rr.received_at, rr.received_by_user_id, \
+    rr.refund_done_at, rr.refund_done_by_user_id, rr.refund_reference";
+
+const ADMIN_RETURN_FROM: &str = "FROM return_requests rr \
+    JOIN stores s ON s.id = rr.store_id \
+    JOIN users u ON u.id = rr.buyer_id \
+    JOIN orders o ON o.id = rr.order_id";
+
+fn admin_view(row: AdminReturnRequestRow, items: Vec<ReturnItemSummary>) -> AdminReturnRequest {
+    AdminReturnRequest {
+        id: row.id,
+        sub_order_id: row.sub_order_id,
+        order_id: row.order_id,
+        buyer_id: row.buyer_id,
+        buyer_phone_masked: mask_phone(&row.buyer_phone),
+        store_id: row.store_id,
+        store_slug: row.store_slug,
+        store_name: row.store_name,
+        reason: row.reason,
+        status: row.status,
+        refund_poisha: row.refund_poisha,
+        refund_status: row.refund_status,
+        seller_note: row.seller_note,
+        created_at: row.created_at,
+        decided_at: row.decided_at,
+        received_at: row.received_at,
+        received_by_user_id: row.received_by_user_id,
+        refund_done_at: row.refund_done_at,
+        refund_done_by_user_id: row.refund_done_by_user_id,
+        refund_reference: row.refund_reference,
+        items,
+    }
+}
+
+/// Load one return request (admin view) by id.
+async fn load_admin_return_request(
+    pool: &PgPool,
+    return_id: Uuid,
+) -> Result<AdminReturnRequest, ApiError> {
+    let row: AdminReturnRequestRow = sqlx::query_as(&format!(
+        "SELECT {ADMIN_RETURN_COLUMNS} {ADMIN_RETURN_FROM} WHERE rr.id = $1"
+    ))
+    .bind(return_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::internal("load admin return request", e))?
+    .ok_or_else(|| ApiError::not_found("return request not found"))?;
+    let items = load_return_items(pool, row.sub_order_id).await?;
+    Ok(admin_view(row, items))
+}
+
+/// The line items for a whole PAGE of returns in ONE
+/// query, grouped per sub-order (the orders-list
+/// precedent) — this is what kills the pre-remake list's
+/// per-row loader loop. `ORDER BY id` keeps each return's
+/// lines in their order-line order.
+async fn load_return_items_set(
+    pool: &PgPool,
+    sub_order_ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<ReturnItemSummary>>, ApiError> {
+    let rows: Vec<(Uuid, String, i32, i64)> = sqlx::query_as(
+        "SELECT sub_order_id, title_snapshot, quantity, line_total_poisha \
+         FROM order_items WHERE sub_order_id = ANY($1) ORDER BY id",
+    )
+    .bind(sub_order_ids)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("load admin return items", e))?;
+    let mut items: HashMap<Uuid, Vec<ReturnItemSummary>> = HashMap::new();
+    for (sub_order_id, title_snapshot, quantity, line_total_poisha) in rows {
+        items.entry(sub_order_id).or_default().push(ReturnItemSummary {
+            title_snapshot,
+            quantity,
+            line_total_poisha,
+        });
+    }
+    Ok(items)
+}
+
+/// The filter predicates shared by the count and the page
+/// query (they must never drift — the stores remake's
+/// count/items lesson). Parameters, in order: status,
+/// refund_status, store_id, queue, canonical phone, raw
+/// search text, id prefix pattern, text pattern.
+const ADMIN_RETURN_FILTERS: &str = "($1::text IS NULL OR rr.status = $1) \
+    AND ($2::text IS NULL OR rr.refund_status = $2) \
+    AND ($3::uuid IS NULL OR rr.store_id = $3) \
+    AND ($4::text IS NULL \
+          OR ($4 = 'awaiting_decision' AND rr.status IN ('requested', 'approved')) \
+          OR ($4 = 'awaiting_refund' AND rr.status = 'received' \
+              AND rr.refund_status = 'pending')) \
+    AND ($6::text IS NULL OR u.phone = $5 OR o.delivery_phone = $5 \
+          OR o.delivery_phone = $6 \
+          OR rr.id::text LIKE $7 OR rr.order_id::text LIKE $7 \
+          OR rr.sub_order_id::text LIKE $7 \
+          OR s.name ILIKE $8 OR s.slug ILIKE $8 OR rr.reason ILIKE $8 \
+          OR o.delivery_name ILIKE $8)";
+
+fn return_order_by(sort: ReturnSort) -> &'static str {
+    match sort {
+        ReturnSort::Newest => "ORDER BY rr.created_at DESC, rr.id DESC",
+        ReturnSort::Oldest => "ORDER BY rr.created_at ASC, rr.id ASC",
+        // refund_poisha is NULL until receipt — NULLS LAST
+        // is required, or un-refunded rows would outrank
+        // real refunds on a money sort.
+        ReturnSort::RefundDesc => "ORDER BY rr.refund_poisha DESC NULLS LAST, rr.id DESC",
+        ReturnSort::RefundAsc => "ORDER BY rr.refund_poisha ASC NULLS LAST, rr.id DESC",
+    }
+}
+
+#[derive(FromRow)]
+struct AdminReturnSummaryRow {
+    total: i64,
+    st_requested: i64,
+    st_approved: i64,
+    st_rejected: i64,
+    st_received: i64,
+    rf_none: i64,
+    rf_pending: i64,
+    rf_done: i64,
+    open_returns: i64,
+    rp_count: i64,
+    rp_amount: i64,
+    done_amount: i64,
+    age_oldest_secs: Option<i64>,
+    age_over_24h: i64,
+    age_over_72h: i64,
+    age_unknown: i64,
+}
+
+/// The whole-queue summary in ONE filter pass over
+/// `return_requests`, plus the shared stranded aggregate.
+async fn admin_return_summary(pool: &PgPool) -> Result<AdminReturnSummary, ApiError> {
+    let row: AdminReturnSummaryRow = sqlx::query_as(
+        "SELECT COUNT(*) AS total, \
+           COUNT(*) FILTER (WHERE status = 'requested') AS st_requested, \
+           COUNT(*) FILTER (WHERE status = 'approved') AS st_approved, \
+           COUNT(*) FILTER (WHERE status = 'rejected') AS st_rejected, \
+           COUNT(*) FILTER (WHERE status = 'received') AS st_received, \
+           COUNT(*) FILTER (WHERE refund_status = 'none') AS rf_none, \
+           COUNT(*) FILTER (WHERE refund_status = 'pending') AS rf_pending, \
+           COUNT(*) FILTER (WHERE refund_status = 'done') AS rf_done, \
+           COUNT(*) FILTER (WHERE status IN ('requested', 'approved')) AS open_returns, \
+           COUNT(*) FILTER (WHERE status = 'received' AND refund_status = 'pending') \
+             AS rp_count, \
+           COALESCE(SUM(refund_poisha) FILTER \
+             (WHERE status = 'received' AND refund_status = 'pending'), 0)::bigint \
+             AS rp_amount, \
+           COALESCE(SUM(refund_poisha) FILTER (WHERE refund_status = 'done'), 0)::bigint \
+             AS done_amount, \
+           (SELECT EXTRACT(EPOCH FROM (now() - MIN(received_at)))::bigint \
+              FROM return_requests \
+             WHERE status = 'received' AND refund_status = 'pending' \
+               AND received_at IS NOT NULL) AS age_oldest_secs, \
+           COUNT(*) FILTER (WHERE status = 'received' AND refund_status = 'pending' \
+             AND received_at < now() - interval '24 hours') AS age_over_24h, \
+           COUNT(*) FILTER (WHERE status = 'received' AND refund_status = 'pending' \
+             AND received_at < now() - interval '72 hours') AS age_over_72h, \
+           COUNT(*) FILTER (WHERE status = 'received' AND refund_status = 'pending' \
+             AND received_at IS NULL) AS age_unknown \
+         FROM return_requests",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("summarise admin returns", e))?;
+    let advance_stranded = stranded_advance_summary(pool).await?;
+    Ok(AdminReturnSummary {
+        total: row.total,
+        by_status: AdminReturnStatusCounts {
+            requested: row.st_requested,
+            approved: row.st_approved,
+            rejected: row.st_rejected,
+            received: row.st_received,
+        },
+        by_refund_status: AdminReturnRefundStatusCounts {
+            none: row.rf_none,
+            pending: row.rf_pending,
+            done: row.rf_done,
+        },
+        open_returns: row.open_returns,
+        refunds_pending: RefundsPending {
+            count: row.rp_count,
+            amount_poisha: row.rp_amount,
+        },
+        refunds_done_amount_poisha: row.done_amount,
+        pending_age: AdminReturnPendingAge {
+            oldest_age_secs: row.age_oldest_secs,
+            over_24h: row.age_over_24h,
+            over_72h: row.age_over_72h,
+            unknown_age_count: row.age_unknown,
+        },
+        advance_stranded,
+    })
+}
+
+/// List return requests for the admin queue (admin returns
+/// remake): a purpose-built masked row assembled set-wise,
+/// plus the whole-queue summary.
+///
+/// Filters, all validated fail-closed (an unknown value is
+/// a 400, never a silently empty page): `status` (the four
+/// return statuses), `refund_status` (none | pending |
+/// done), `store_id`, and `queue` — `awaiting_decision`
+/// (the metrics open-returns population) or
+/// `awaiting_refund` (the metrics refunds-pending
+/// population). `q` searches with the platform's phone
+/// discipline: a BD phone in any typed form (Bengali digits
+/// transliterated first) matches the buyer's account phone
+/// or the order's delivery phone EXACTLY — phones are never
+/// substring-searched; a return / order / sub-order id
+/// prefix (4+ hex/dash characters) matches by prefix; other
+/// text matches the store name/slug, the return reason and
+/// the delivery name, LIKE-escaped. Sorts are
+/// domain-validated; with no explicit sort, the
+/// `awaiting_refund` queue works oldest-first (a FIFO money
+/// queue — the shipments stale-first precedent) and every
+/// other view is newest-first.
+#[allow(clippy::too_many_arguments)]
 pub async fn list_return_requests_for_admin(
     pool: &PgPool,
+    status: Option<&str>,
     refund_status: Option<&str>,
+    store_id: Option<Uuid>,
+    queue: Option<&str>,
+    q: Option<&str>,
+    sort: Option<&str>,
     page: Option<i64>,
     limit: Option<i64>,
-) -> Result<SellerReturnRequestList, ApiError> {
-    if let Some(status) = refund_status {
-        if !matches!(status, "none" | "pending" | "done") {
+) -> Result<AdminReturnList, ApiError> {
+    if let Some(status) = status {
+        if !matches!(status, "requested" | "approved" | "rejected" | "received") {
             return Err(ApiError::bad_request(format!(
-                "unknown refund_status '{status}'"
+                "status must be one of: requested, approved, rejected, received \
+                 (got '{status}')"
             )));
         }
     }
+    if let Some(refund_status) = refund_status {
+        if !matches!(refund_status, "none" | "pending" | "done") {
+            return Err(ApiError::bad_request(format!(
+                "refund_status must be one of: none, pending, done \
+                 (got '{refund_status}')"
+            )));
+        }
+    }
+    if let Some(queue) = queue {
+        if !matches!(queue, "awaiting_decision" | "awaiting_refund") {
+            return Err(ApiError::bad_request(format!(
+                "queue must be one of: awaiting_decision, awaiting_refund \
+                 (got '{queue}')"
+            )));
+        }
+    }
+    let sort = match sort {
+        Some(raw) => validate_return_list_sort(Some(raw)).map_err(ApiError::bad_request)?,
+        None if queue == Some("awaiting_refund") => ReturnSort::Oldest,
+        None => ReturnSort::Newest,
+    };
     let (page, limit) = clamp_pagination(page, limit);
     let offset = (page - 1) * limit;
 
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM return_requests rr \
-         WHERE ($1::text IS NULL OR rr.refund_status = $1)",
-    )
+    let q_trim: Option<String> = q
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(bn_to_en_digits);
+    let phone_exact: Option<String> = q_trim.as_deref().and_then(normalize_bd_phone);
+    let id_prefix: Option<String> = q_trim.as_deref().and_then(|text| {
+        let lowered = text.to_lowercase();
+        if lowered.len() >= 4 && lowered.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+            // Hex digits and dashes carry no LIKE wildcards,
+            // so the prefix pattern needs no escaping.
+            Some(format!("{lowered}%"))
+        } else {
+            None
+        }
+    });
+    let text_pattern: Option<String> = q_trim.as_deref().map(search_like_pattern);
+
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) {ADMIN_RETURN_FROM} WHERE {ADMIN_RETURN_FILTERS}"
+    ))
+    .bind(status)
     .bind(refund_status)
+    .bind(store_id)
+    .bind(queue)
+    .bind(&phone_exact)
+    .bind(&q_trim)
+    .bind(&id_prefix)
+    .bind(&text_pattern)
     .fetch_one(pool)
     .await
     .map_err(|e| ApiError::internal("count admin return requests", e))?;
 
-    let rows: Vec<ReturnRequestRow> = sqlx::query_as(&format!(
-        "SELECT {RETURN_COLUMNS} {RETURN_FROM} \
-         WHERE ($1::text IS NULL OR rr.refund_status = $1) \
-         ORDER BY rr.created_at DESC, rr.id LIMIT $2 OFFSET $3"
+    let rows: Vec<AdminReturnRequestRow> = sqlx::query_as(&format!(
+        "SELECT {ADMIN_RETURN_COLUMNS} {ADMIN_RETURN_FROM} \
+         WHERE {ADMIN_RETURN_FILTERS} {} LIMIT $9 OFFSET $10",
+        return_order_by(sort)
     ))
+    .bind(status)
     .bind(refund_status)
+    .bind(store_id)
+    .bind(queue)
+    .bind(&phone_exact)
+    .bind(&q_trim)
+    .bind(&id_prefix)
+    .bind(&text_pattern)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("list admin return requests", e))?;
 
-    let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        items.push(seller_view(pool, row).await?);
-    }
-    Ok(SellerReturnRequestList {
+    let sub_order_ids: Vec<Uuid> = rows.iter().map(|row| row.sub_order_id).collect();
+    let items_by_sub_order = load_return_items_set(pool, &sub_order_ids).await?;
+    let items = rows
+        .into_iter()
+        .map(|row| {
+            let items = items_by_sub_order
+                .get(&row.sub_order_id)
+                .cloned()
+                .unwrap_or_default();
+            admin_view(row, items)
+        })
+        .collect();
+
+    let summary = admin_return_summary(pool).await?;
+    Ok(AdminReturnList {
         items,
         total,
         page,
         limit,
+        summary,
     })
 }
 
-/// Record that the platform HAS refunded the buyer off-platform
-/// (bKash / cash — no gateway refund API is wired). Only a
-/// `pending` refund can be marked done; anything else is a 409,
-/// so a refund can never be recorded twice.
+/// The admin return detail (see [`AdminReturnDetail`]).
+pub async fn get_admin_return_request(
+    pool: &PgPool,
+    return_id: Uuid,
+) -> Result<AdminReturnDetail, ApiError> {
+    let request = load_admin_return_request(pool, return_id).await?;
+
+    #[derive(FromRow)]
+    struct ReturnDetailFactsRow {
+        delivery_name: String,
+        delivery_phone: String,
+        delivery_district: Option<String>,
+        order_note: Option<String>,
+        order_payment_status: String,
+        advance_paid_poisha: i64,
+        goods_subtotal_poisha: i64,
+        discount_poisha: i64,
+        gift_card_discount_poisha: i64,
+        loyalty_discount_poisha: i64,
+        delivery_charge_poisha: i64,
+        commission_poisha: i64,
+        seller_payout_poisha: i64,
+    }
+    let facts: ReturnDetailFactsRow = sqlx::query_as(
+        "SELECT o.delivery_name, o.delivery_phone, o.delivery_district, \
+           o.order_note, o.payment_status AS order_payment_status, \
+           o.advance_paid_poisha, so.goods_subtotal_poisha, so.discount_poisha, \
+           so.gift_card_discount_poisha, so.loyalty_discount_poisha, \
+           so.delivery_charge_poisha, so.commission_poisha, so.seller_payout_poisha \
+         FROM orders o JOIN sub_orders so ON so.order_id = o.id \
+         WHERE so.id = $1",
+    )
+    .bind(request.sub_order_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("load admin return detail facts", e))?;
+
+    // The gift-card share restored at receipt, from the
+    // ledger — the authoritative record of the restore.
+    let gift_card_restored_poisha: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(delta_poisha), 0)::bigint FROM gift_card_ledger \
+         WHERE sub_order_id = $1 AND kind = 'return_restore'",
+    )
+    .bind(request.sub_order_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("load gift-card restore for return detail", e))?;
+
+    #[derive(FromRow)]
+    struct ReturnPaymentRow {
+        method: String,
+        status: String,
+        amount_poisha: i64,
+        refund_amount_poisha: i64,
+        refunded_at: Option<DateTime<Utc>>,
+    }
+    let payment: Option<ReturnPaymentRow> = sqlx::query_as(
+        "SELECT method, status, amount_poisha, refund_amount_poisha, refunded_at \
+         FROM payments WHERE order_id = $1 AND status IN ('paid', 'refunded') \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(request.order_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::internal("load payment for return detail", e))?;
+
+    #[derive(FromRow)]
+    struct ReturnShipmentRow {
+        id: Uuid,
+        courier: String,
+        manual_courier_name: Option<String>,
+        status: String,
+    }
+    let shipment: Option<ReturnShipmentRow> = sqlx::query_as(
+        "SELECT id, courier, manual_courier_name, status FROM shipments \
+         WHERE sub_order_id = $1",
+    )
+    .bind(request.sub_order_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::internal("load shipment for return detail", e))?;
+
+    let audit_entries =
+        list_audit_for_target(pool, "return_request", &return_id.to_string(), 20).await?;
+
+    Ok(AdminReturnDetail {
+        delivery_name: facts.delivery_name,
+        delivery_phone: facts.delivery_phone,
+        delivery_district: facts.delivery_district,
+        order_note: facts.order_note,
+        order_payment_status: facts.order_payment_status,
+        advance_paid_poisha: facts.advance_paid_poisha,
+        money: AdminReturnMoney {
+            goods_subtotal_poisha: facts.goods_subtotal_poisha,
+            discount_poisha: facts.discount_poisha,
+            gift_card_discount_poisha: facts.gift_card_discount_poisha,
+            gift_card_restored_poisha,
+            loyalty_discount_poisha: facts.loyalty_discount_poisha,
+            delivery_charge_poisha: facts.delivery_charge_poisha,
+            commission_poisha: facts.commission_poisha,
+            seller_payout_poisha: facts.seller_payout_poisha,
+        },
+        payment: payment.map(|row| AdminReturnPayment {
+            method: row.method,
+            status: row.status,
+            amount_poisha: row.amount_poisha,
+            refund_amount_poisha: row.refund_amount_poisha,
+            refunded_at: row.refunded_at,
+        }),
+        shipment: shipment.map(|row| AdminReturnShipmentRef {
+            id: row.id,
+            courier: row.courier,
+            manual_courier_name: row.manual_courier_name,
+            status: row.status,
+        }),
+        audit_entries,
+        request,
+    })
+}
+
+/// Record that the platform HAS refunded the buyer
+/// off-platform (bKash / cash — no gateway refund API is
+/// wired). Only a `pending` refund can be marked done;
+/// anything else is a 409, so a refund can never be
+/// recorded twice.
+///
+/// Admin returns remake — the payouts mark-paid canon,
+/// applied to this surface's version of the same hole
+/// (pre-remake, refund-done recorded NOTHING: no
+/// reference, no actor, no timestamp of its own):
+///
+/// * A payment reference is REQUIRED whenever cash
+///   actually moved (the stored refund is > 0): it is the
+///   proof tying this record to a real transfer. A
+///   provided reference is validated by the shared domain
+///   validator BEFORE the transaction opens — an invalid
+///   one is a 400 with nothing written. A zero-cash
+///   completion (the whole refund was restored to a gift
+///   card at receipt; no cash moves at done time) needs
+///   none, and demanding one would force fabrication; a
+///   reference provided anyway is stored.
+/// * The row is stamped with the moment and the acting
+///   admin (migration 0082), the audit detail carries the
+///   reference and the exact amount, and the buyer is
+///   told (`return_refund_done`) in the same transaction —
+///   only when cash moved.
+/// * The legality check runs BEFORE the missing-reference
+///   check, under the row lock: a repeat call on a done
+///   refund is a 409 whether or not it carries a
+///   reference, never a 400.
 pub async fn mark_refund_done(
     pool: &PgPool,
     admin_id: Uuid,
     return_id: Uuid,
-) -> Result<SellerReturnRequest, ApiError> {
-    // Wave 28: the status check, the update and the audit row
-    // (`return.refund_done`) run in one transaction — marking
-    // a refund done is the platform asserting money moved
-    // off-platform, so it is exactly the kind of claim the
-    // audit log exists to pin to an admin.
+    payment_reference: Option<&str>,
+) -> Result<AdminReturnRequest, ApiError> {
+    // A PROVIDED reference is validated up front (the
+    // payouts canon): 400 before any write.
+    let reference: Option<String> = match payment_reference {
+        Some(raw) => Some(validate_payment_reference(raw).map_err(ApiError::bad_request)?),
+        None => None,
+    };
+
+    // Wave 28: the status check, the update and the audit
+    // row (`return.refund_done`) run in one transaction —
+    // marking a refund done is the platform asserting money
+    // moved off-platform, so it is exactly the kind of
+    // claim the audit log exists to pin to an admin.
     //
-    // Wave 41 (audit HI-52): the same transaction now also
+    // Wave 41 (audit HI-52): the same transaction also
     // settles the refund against the PAYMENT that collected
-    // the order's money (see `settle_payment_refund` below) —
-    // before this wave the two records disagreed forever: the
-    // return said refunded, the payment still said `paid`.
-    // The status read also takes the row lock now, so two
-    // admins marking the same refund done concurrently cannot
-    // both pass the `pending` check and double-count the
-    // payment bookkeeping.
+    // the order's money (see `settle_payment_refund`
+    // below). The status read takes the row lock, so two
+    // admins marking the same refund done concurrently
+    // cannot both pass the `pending` check and double-count
+    // the payment bookkeeping.
+    //
+    // Admin returns remake: the settlement now runs
+    // UNCONDITIONALLY with the collapsed amount (0 for a
+    // fully gift-card-restored refund). The pre-remake
+    // `refund > 0` gate skipped the completion count for
+    // exactly the orders whose only refund was zero-cash,
+    // leaving their payment `paid` forever; the count is
+    // the Wave 41 rule ("every sub-order's refund recorded
+    // done"), and a zero amount accumulates as zero.
     let mut tx = pool
         .begin()
         .await
@@ -716,31 +1436,53 @@ pub async fn mark_refund_done(
             "refund is not pending (currently '{refund_status}')"
         )));
     }
+    // Collapse the Option<i64> snapshot: a pending refund
+    // always carries one in practice (receipt writes it),
+    // and 0 is the only honest reading of its absence.
+    let amount = refund_poisha.unwrap_or(0);
+    if amount > 0 && reference.is_none() {
+        return Err(ApiError::bad_request(
+            "a payment reference is required to record a refund that moved cash",
+        ));
+    }
 
-    sqlx::query("UPDATE return_requests SET refund_status = 'done' WHERE id = $1")
-        .bind(return_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| ApiError::internal("mark refund done", e))?;
+    sqlx::query(
+        "UPDATE return_requests SET refund_status = 'done', refund_done_at = now(), \
+         refund_done_by_user_id = $2, refund_reference = $3 WHERE id = $1",
+    )
+    .bind(return_id)
+    .bind(admin_id)
+    .bind(&reference)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("mark refund done", e))?;
     record_admin_action(
         &mut *tx,
         admin_id,
         "return.refund_done",
         "return_request",
         Some(&return_id.to_string()),
-        None,
+        Some(json!({
+            "from": "pending",
+            "to": "done",
+            "refund_reference": reference,
+            "refund_poisha": amount,
+        })),
     )
     .await?;
 
-    if let Some(amount) = refund_poisha.filter(|amount| *amount > 0) {
-        settle_payment_refund(&mut tx, sub_order_id, amount).await?;
+    settle_payment_refund(&mut tx, sub_order_id, amount).await?;
+
+    if amount > 0 {
+        crate::notices::enqueue_return_refund_notice(&mut tx, return_id, reference.as_deref())
+            .await?;
     }
 
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("commit mark refund done", e))?;
 
-    load_seller_return_request(pool, return_id).await
+    load_admin_return_request(pool, return_id).await
 }
 
 /// Wave 41 (security audit HI-52): fold ONE recorded return
@@ -886,7 +1628,9 @@ pub struct DecideReturnRequest {
 pub struct ListReturnsQuery {
     pub page: Option<i64>,
     pub limit: Option<i64>,
-    /// Admin list only: filter by the refund lifecycle.
+    /// Legacy field, ignored by the buyer/seller lists
+    /// (the admin list has its own query struct,
+    /// `AdminListReturnsQuery`).
     pub refund_status: Option<String>,
 }
 
@@ -958,17 +1702,39 @@ pub async fn received_return_handler(
     Ok(Json(mark_return_received(pool, &user, id).await?))
 }
 
+/// The admin list's query (admin returns remake): the
+/// buyer/seller `ListReturnsQuery` keeps its two fields;
+/// the admin queue's filters live here so the shared
+/// struct never grows admin-only meanings.
+#[derive(Deserialize)]
+pub struct AdminListReturnsQuery {
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+    pub status: Option<String>,
+    pub refund_status: Option<String>,
+    pub store_id: Option<Uuid>,
+    /// awaiting_decision | awaiting_refund
+    pub queue: Option<String>,
+    pub q: Option<String>,
+    pub sort: Option<String>,
+}
+
 pub async fn list_admin_return_requests_handler(
     State(state): State<AppState>,
     user: AuthUser,
-    Query(query): Query<ListReturnsQuery>,
-) -> Result<Json<SellerReturnRequestList>, ApiError> {
+    Query(query): Query<AdminListReturnsQuery>,
+) -> Result<Json<AdminReturnList>, ApiError> {
     require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
     Ok(Json(
         list_return_requests_for_admin(
             pool,
+            query.status.as_deref(),
             query.refund_status.as_deref(),
+            query.store_id,
+            query.queue.as_deref(),
+            query.q.as_deref(),
+            query.sort.as_deref(),
             query.page,
             query.limit,
         )
@@ -976,12 +1742,37 @@ pub async fn list_admin_return_requests_handler(
     ))
 }
 
+pub async fn get_admin_return_request_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Json<AdminReturnDetail>, ApiError> {
+    require_admin(&state, &user).await?;
+    let pool = state.require_pool()?;
+    Ok(Json(get_admin_return_request(pool, id).await?))
+}
+
+#[derive(Deserialize)]
+pub struct MarkRefundDoneInput {
+    /// The off-platform payment reference (bKash/Nagad
+    /// transaction id, bank reference) — required when the
+    /// refund moved cash; see `mark_refund_done`.
+    pub payment_reference: Option<String>,
+}
+
 pub async fn refund_done_handler(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
-) -> Result<Json<SellerReturnRequest>, ApiError> {
+    // The body stays OPTIONAL at the extractor level: a
+    // zero-cash completion legitimately sends none. The
+    // service decides whether the absence is an error.
+    body: Option<Json<MarkRefundDoneInput>>,
+) -> Result<Json<AdminReturnRequest>, ApiError> {
     let admin = require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    Ok(Json(mark_refund_done(pool, admin.id, id).await?))
+    let reference = body.and_then(|Json(input)| input.payment_reference);
+    Ok(Json(
+        mark_refund_done(pool, admin.id, id, reference.as_deref()).await?,
+    ))
 }

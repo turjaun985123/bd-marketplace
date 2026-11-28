@@ -41,7 +41,12 @@
 //!   Only the ADMIN moderation endpoints are audited; a seller
 //!   hiding a question on their own product is routine
 //!   moderation, not a platform action.
-//! - `return.refund_done` — target `return_request`, no detail.
+//! - `return.refund_done` — target `return_request`,
+//!   detail `{from, to, refund_reference, refund_poisha}`
+//!   (admin returns remake: the reference the admin
+//!   recorded for the off-platform refund — null when a
+//!   zero-cash completion needed none — and the exact
+//!   cash figure marked done).
 //! - `shipment.refresh` — target `shipment`, detail
 //!   `{from, to, raw_status, courier, sub_order_id}`
 //!   (admin shipments remake): written ONLY when an

@@ -232,6 +232,8 @@ function kindLabel(kind: string): string {
       return "যাচাইকরণ প্রত্যাখ্যাত — Verification rejected";
     case "return_update":
       return "রিটার্ন আপডেট — Return update";
+    case "return_refund_done":
+      return "রিফান্ড সম্পন্ন — Refund completed";
     case "store_new_product":
       return "নতুন পণ্য — New product";
     case "store_new_post":
