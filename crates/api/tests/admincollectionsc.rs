@@ -227,7 +227,7 @@ async fn admincollections_membership_visibility_and_cap() {
     assert_eq!(status, StatusCode::OK, "set membership: {set_body}");
     assert_eq!(
         product_ids(&set_body),
-        [&visible, &draft, &fragile],
+        [visible.as_str(), draft.as_str(), fragile.as_str()],
         "the admin view carries every member in order"
     );
 
@@ -240,7 +240,7 @@ async fn admincollections_membership_visibility_and_cap() {
     assert_eq!(landing["title"], "Mixed Shelf", "landing header: {landing}");
     assert_eq!(
         product_ids(&landing),
-        [&visible],
+        [visible.as_str()],
         "the draft member never reaches the landing"
     );
 
@@ -250,7 +250,7 @@ async fn admincollections_membership_visibility_and_cap() {
     assert_eq!(sections.len(), 1, "one active collection: {feed}");
     assert_eq!(
         product_ids(&sections[0]),
-        [&visible],
+        [visible.as_str()],
         "the feed rail filters identically"
     );
 
