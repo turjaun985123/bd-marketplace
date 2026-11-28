@@ -644,7 +644,16 @@ async fn admin_returns_settle_accumulation_and_zero_cash_flip() {
     let order2_id = order2["id"].as_str().expect("order 2 id").to_string();
     let payment2_id = order2["payment"]["id"].as_str().expect("payment 2 id").to_string();
     let gateway_ref2 = order2["payment"]["gateway_ref"].as_str().expect("gateway ref 2").to_string();
-    assert_eq!(order2["payment"]["amount_poisha"], 6_000, "only the delivery was gateway-paid");
+    // The order view's PaymentSummary carries no amount —
+    // the 6_000 (delivery only; the card covered the
+    // goods) is read from the payment row itself.
+    let (paid_amount,): (i64,) =
+        sqlx::query_as("SELECT amount_poisha FROM payments WHERE id = $1::uuid")
+            .bind(&payment2_id)
+            .fetch_one(&pool)
+            .await
+            .expect("payment 2 row");
+    assert_eq!(paid_amount, 6_000, "only the delivery was gateway-paid");
     settle_online(&app, &gateway_ref2, 6_000).await;
     let sub_c = sub_of(&order2, &store_c);
     deliver_sub(&app, &seller_c, &sub_c).await;
