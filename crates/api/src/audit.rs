@@ -477,7 +477,6 @@ const AUDIT_DETAIL_MASKED: &str = "[masked]";
 /// domain when the admin bulk-import detail became the
 /// second consumer (admin bulk imports remake) — one
 /// rule, one home.
-
 /// Mask one detail value under its key, recursively.
 /// The key rules (admin audit remake, from the
 /// surface-21 sensitivity census):
