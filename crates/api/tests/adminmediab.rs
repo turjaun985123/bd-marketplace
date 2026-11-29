@@ -413,7 +413,8 @@ async fn adminmediab_detail_and_delete_canon() {
         Method::PATCH,
         &format!("/v1/seller/products/{product}/images"),
         Some(json!({ "items": [
-            { "id": gallery_id, "variant_id": variant_id }
+            { "id": primary_id, "position": 0, "is_primary": true },
+            { "id": gallery_id, "position": 1, "is_primary": false, "variant_id": variant_id }
         ] })),
         Some(&seller),
     )
