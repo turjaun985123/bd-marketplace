@@ -14564,6 +14564,7 @@ mod tests {
             product_title: String::new(),
             sale_title: String::new(),
             post_title: String::new(),
+            content_title: String::new(),
             card_last4: String::new(),
             note: String::new(),
             payment_reference: String::new(),
