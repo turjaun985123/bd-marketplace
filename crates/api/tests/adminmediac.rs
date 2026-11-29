@@ -365,7 +365,7 @@ async fn set_sub_order_status(
     let uri = format!("/v1/seller/sub-orders/{sub_order_id}/status");
     call(
         app,
-        Method::POST,
+        Method::PATCH,
         &uri,
         Some(json!({ "status": status })),
         Some(token),
