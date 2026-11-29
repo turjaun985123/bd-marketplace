@@ -40,8 +40,14 @@
 //!   note is required too, and the outgoing takedown's
 //!   reason and actor are preserved alongside it).
 //! - `settings.update` — target `platform_settings`, detail
-//!   `{changed_keys}`: the NAMES of the settings the patch
-//!   changed, never their values.
+//!   `{changed_keys, changes}`: the names of the settings
+//!   the patch ACTUALLY changed (a provided-but-unchanged
+//!   field is not a change, admin settings remake) plus,
+//!   per key, the old and new EFFECTIVE values
+//!   (`{key: {from, to}}`). Settings values are platform
+//!   policy numbers, not secrets; the upsert storage keeps
+//!   no history, so this row is the only record of what a
+//!   money lever was and became.
 //! - `verification.approve` (detail `{tier}` plus, since the
 //!   admin verifications remake, `document_present`,
 //!   `no_document_override` and the `version` decided at),

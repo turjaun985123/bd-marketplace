@@ -121,12 +121,13 @@ use chrono::{DateTime, Utc};
 use domain::{
     gift_card_applicable_poisha, gift_card_display_prefix, gift_card_last4, gift_card_status,
     mask_phone, normalize_gift_card_code, search_like_pattern, validate_gift_card_adjust,
-    validate_gift_card_bulk_count, validate_gift_card_disable_reason, validate_gift_card_issue,
+    validate_gift_card_bulk_count, validate_gift_card_default_validity_days,
+    validate_gift_card_disable_reason, validate_gift_card_issue,
     validate_gift_card_list_sort, GiftCardSort, GIFT_CARD_CODE_PREFIX, GIFT_CARD_CODE_RANDOM_CHARS,
     GIFT_CARD_DEFAULT_VALIDITY_DAYS, GIFT_CARD_LEDGER_ADMIN_ADJUST, GIFT_CARD_LEDGER_CANCEL_RESTORE,
     GIFT_CARD_LEDGER_ISSUE, GIFT_CARD_LEDGER_REDEEM, GIFT_CARD_LEDGER_RETURN_RESTORE,
     GIFT_CARD_EXPIRY_REMINDER_WINDOW_DAYS, GIFT_CARD_MAX_ADJUST_NOTE_CHARS,
-    GIFT_CARD_MAX_VALIDITY_DAYS, GIFT_CARD_VALIDITY_SETTING_KEY, NOTIFICATION_GIFT_CARD_ADJUSTED,
+    GIFT_CARD_VALIDITY_SETTING_KEY, NOTIFICATION_GIFT_CARD_ADJUSTED,
     NOTIFICATION_GIFT_CARD_DISABLED, NOTIFICATION_GIFT_CARD_ENABLED,
     NOTIFICATION_GIFT_CARD_EXPIRING, STORE_ACTION_MANAGE_PAYOUTS, STORE_ACTION_VIEW_FINANCES,
 };
@@ -613,9 +614,11 @@ fn validate_status_filter(status: Option<&str>) -> Result<(), ApiError> {
 /// The effective default validity in days (Wave 60): the
 /// platform setting when it parses to a valid day count,
 /// else the domain constant — the DB > const precedent.
-async fn effective_default_validity_days(pool: &PgPool) -> i64 {
+/// `pub` since the admin settings remake: the settings
+/// view resolves the same value through here.
+pub async fn effective_default_validity_days(pool: &PgPool) -> i64 {
     match platform_setting_i64(pool, GIFT_CARD_VALIDITY_SETTING_KEY).await {
-        Some(days) if (1..=GIFT_CARD_MAX_VALIDITY_DAYS).contains(&days) => days,
+        Some(days) if validate_gift_card_default_validity_days(days) => days,
         _ => GIFT_CARD_DEFAULT_VALIDITY_DAYS,
     }
 }

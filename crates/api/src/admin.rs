@@ -114,14 +114,18 @@ use domain::{
     is_valid_payout_status, mask_phone, normalize_bd_phone, parse_setting_i64,
     search_like_pattern, shipment_aged_setting_key, to_local_phone,
     validate_admin_product_list_sort, validate_advance_bps, validate_advance_threshold,
-    validate_commission_bps, validate_fulfillment_sla_hours, validate_order_list_sort,
+    validate_commission_bps, validate_fulfillment_sla_hours,
+    validate_gift_card_default_validity_days, validate_min_payout_poisha,
+    validate_order_list_sort,
     validate_payout_list_sort, validate_payout_rejection_reason, validate_payment_reference,
     validate_plan_free_product_cap, validate_product_restore_note,
     validate_product_takedown_reason, validate_promotion_price_per_day,
     validate_shipment_list_sort, validate_store_list_sort, validate_subscription_price,
     validate_suspension_note, validate_user_list_sort, BuyerRiskInputs, OrderSort, PayoutSort,
     ProductSort, ShipmentSort, StoreSort, UserSort,
-    ADVANCE_PERCENT_BPS_KEY, ADVANCE_THRESHOLD_KEY, COMMISSION_BPS_KEY, KYC_PAYOUT_GATE_KEY,
+    ADVANCE_PERCENT_BPS_KEY, ADVANCE_THRESHOLD_KEY, COMMISSION_BPS_KEY,
+    FULFILLMENT_CONFIRM_SLA_HOURS_KEY, FULFILLMENT_SHIP_SLA_HOURS_KEY,
+    GIFT_CARD_DEFAULT_VALIDITY_DAYS, GIFT_CARD_VALIDITY_SETTING_KEY, KYC_PAYOUT_GATE_KEY,
     MIN_PAYOUT_KEY, MIN_PAYOUT_POISHA, NOTIFICATION_PRODUCT_RESTORED,
     NOTIFICATION_PRODUCT_TAKEN_DOWN, NOTIFICATION_STORE_REACTIVATED, NOTIFICATION_STORE_SUSPENDED,
     PLAN_BUSINESS, PLAN_FREE_PRODUCT_CAP_KEY, PLAN_PRO, PROMOTION_PRICE_PER_DAY_KEY,
@@ -153,11 +157,6 @@ use crate::{ApiError, AppState};
 
 /// The platform's public name, reported by the settings endpoint.
 pub const PLATFORM_NAME: &str = "BD Marketplace";
-
-/// Highest minimum-payout setting an admin may store (100,000
-/// taka). The floor exists so a typo cannot price every seller
-/// out of ever being paid; zero is allowed (no minimum).
-const MAX_MIN_PAYOUT_POISHA: i64 = 10_000_000;
 
 /// The payout column list shared by the transition UPDATE's
 /// RETURNING clause (matches the `Payout` view in `payouts`).
@@ -193,11 +192,6 @@ pub async fn platform_setting_i64(pool: &PgPool, key: &str) -> Option<i64> {
             .await
             .ok();
     raw.flatten().and_then(|value| parse_setting_i64(&value))
-}
-
-/// Is `value` a storable minimum-payout setting?
-fn valid_min_payout_setting(value: i64) -> bool {
-    (0..=MAX_MIN_PAYOUT_POISHA).contains(&value)
 }
 
 /// The commission rate checkout must use right now: the admin
@@ -251,7 +245,7 @@ pub async fn effective_advance_threshold(state: &AppState) -> i64 {
 pub async fn effective_min_payout(state: &AppState) -> i64 {
     if let Some(pool) = &state.pool {
         if let Some(value) = platform_setting_i64(pool, MIN_PAYOUT_KEY).await {
-            if valid_min_payout_setting(value) {
+            if validate_min_payout_poisha(value) {
                 return value;
             }
         }
@@ -3997,7 +3991,90 @@ pub struct AdminSettings {
     /// Delivery-time estimate for outside Dhaka
     /// (Wave 54), [earliest, latest] days.
     pub delivery_days_outside_dhaka: (i64, i64),
+    /// Fulfillment confirm SLA in hours (Wave 40 key,
+    /// exposed by the admin settings remake) — see
+    /// `fulfillment::effective_fulfillment_sla`.
+    pub fulfillment_confirm_sla_hours: i64,
+    /// Fulfillment ship SLA in hours (Wave 40 key, exposed
+    /// by the admin settings remake).
+    pub fulfillment_ship_sla_hours: i64,
+    /// Admin shipments aged threshold for the `created`
+    /// status, in hours (exposed by the admin settings
+    /// remake) — see [`effective_shipment_aged_thresholds`].
+    pub shipment_aged_created_hours: i64,
+    /// Aged threshold for `picked_up`, in hours.
+    pub shipment_aged_picked_up_hours: i64,
+    /// Aged threshold for `in_transit`, in hours.
+    pub shipment_aged_in_transit_hours: i64,
+    /// Aged threshold for `out_for_delivery`, in hours.
+    pub shipment_aged_out_for_delivery_hours: i64,
+    /// Aged threshold for `partial_delivered`, in hours.
+    pub shipment_aged_partial_delivered_hours: i64,
+    /// Aged threshold for `return_in_transit`, in hours.
+    pub shipment_aged_return_in_transit_hours: i64,
+    /// Aged threshold for `unknown`, in hours.
+    pub shipment_aged_unknown_hours: i64,
+    /// Default gift-card validity in days when an issuer
+    /// picks none (Wave 60 key, exposed by the admin
+    /// settings remake) — see the gift_cards module.
+    pub gift_card_default_validity_days: i64,
     pub platform_name: &'static str,
+    /// Where each value above comes from (admin settings
+    /// remake): `"stored"` when a valid `platform_settings`
+    /// row drives it, `"default"` when it falls back to the
+    /// startup value (environment, then built-in constant)
+    /// or to the built-in constant alone.
+    pub sources: AdminSettingsSources,
+}
+
+/// The per-field source map of [`AdminSettings`] (admin
+/// settings remake): one `"stored"` / `"default"` entry per
+/// tunable field, in the same field order. The settings
+/// page badges every input with it — an admin can tell a
+/// deliberate override from an untouched default at a
+/// glance, which the values alone never showed.
+#[derive(Debug, Serialize)]
+pub struct AdminSettingsSources {
+    pub commission_bps: &'static str,
+    pub min_payout_poisha: &'static str,
+    pub advance_percent_bps: &'static str,
+    pub advance_threshold_poisha: &'static str,
+    pub kyc_payout_gate: &'static str,
+    pub promotion_price_per_day_poisha: &'static str,
+    pub subscription_price_pro_poisha: &'static str,
+    pub subscription_price_business_poisha: &'static str,
+    pub plan_free_product_cap: &'static str,
+    pub media_max_images_per_product: &'static str,
+    pub media_store_quota_mb: &'static str,
+    pub delivery_days_inside_dhaka: &'static str,
+    pub delivery_days_dhaka_suburb: &'static str,
+    pub delivery_days_outside_dhaka: &'static str,
+    pub fulfillment_confirm_sla_hours: &'static str,
+    pub fulfillment_ship_sla_hours: &'static str,
+    pub shipment_aged_created_hours: &'static str,
+    pub shipment_aged_picked_up_hours: &'static str,
+    pub shipment_aged_in_transit_hours: &'static str,
+    pub shipment_aged_out_for_delivery_hours: &'static str,
+    pub shipment_aged_partial_delivered_hours: &'static str,
+    pub shipment_aged_return_in_transit_hours: &'static str,
+    pub shipment_aged_unknown_hours: &'static str,
+    pub gift_card_default_validity_days: &'static str,
+}
+
+/// `"stored"` when a valid row for `key` is what the
+/// matching `effective_*` reader would apply, `"default"`
+/// otherwise. Applies the reader's own rule — parse, then
+/// the key's domain validator — to the raw rows the
+/// settings view loaded once.
+fn setting_source_i64(
+    rows: &std::collections::HashMap<String, String>,
+    key: &str,
+    valid: impl Fn(i64) -> bool,
+) -> &'static str {
+    match rows.get(key).and_then(|raw| parse_setting_i64(raw)) {
+        Some(value) if valid(value) => "stored",
+        _ => "default",
+    }
 }
 
 /// The current effective settings.
@@ -4018,6 +4095,89 @@ pub async fn get_settings(state: &AppState) -> AdminSettings {
     // other rule.
     let delivery_ranges =
         crate::delivery_estimates::effective_delivery_day_ranges(state.pool.as_ref()).await;
+    // Admin settings remake: the fulfillment SLA pair, the
+    // shipment aged thresholds and the gift-card default
+    // validity join the view — all three were live-read
+    // platform settings that only SQL could write (the
+    // README named exposing them here as this remake's
+    // follow-up). Their resolvers stay in their own modules.
+    let sla = crate::fulfillment::effective_fulfillment_sla(state).await;
+    let aged = match &state.pool {
+        Some(pool) => effective_shipment_aged_thresholds(pool).await,
+        None => ShipmentAgedThresholds {
+            created: default_shipment_aged_hours("created").expect("created has a default"),
+            picked_up: default_shipment_aged_hours("picked_up").expect("picked_up default"),
+            in_transit: default_shipment_aged_hours("in_transit").expect("in_transit default"),
+            out_for_delivery: default_shipment_aged_hours("out_for_delivery")
+                .expect("out_for_delivery default"),
+            partial_delivered: default_shipment_aged_hours("partial_delivered")
+                .expect("partial_delivered default"),
+            return_in_transit: default_shipment_aged_hours("return_in_transit")
+                .expect("return_in_transit default"),
+            unknown: default_shipment_aged_hours("unknown").expect("unknown default"),
+        },
+    };
+    let gift_card_validity = match &state.pool {
+        Some(pool) => crate::gift_cards::effective_default_validity_days(pool).await,
+        None => GIFT_CARD_DEFAULT_VALIDITY_DAYS,
+    };
+    // The raw rows, loaded once, for the source map: each
+    // key's source is decided by the SAME parse + validate
+    // rule its reader applies, so the badge can never claim
+    // "stored" for a row the platform actually ignores.
+    let stored_rows: std::collections::HashMap<String, String> = match &state.pool {
+        Some(pool) => sqlx::query_as::<_, (String, String)>(
+            "SELECT key, value FROM platform_settings",
+        )
+        .fetch_all(pool)
+        .await
+        .map(|rows| rows.into_iter().collect())
+        .unwrap_or_default(),
+        None => std::collections::HashMap::new(),
+    };
+    let aged_source = |status: &str| -> &'static str {
+        let key = shipment_aged_setting_key(status).expect("non-terminal status has a key");
+        setting_source_i64(&stored_rows, key, validate_fulfillment_sla_hours)
+    };
+    let delivery_source = |key: &str| -> &'static str {
+        match stored_rows
+            .get(key)
+            .and_then(|raw| domain::parse_delivery_day_range(raw))
+        {
+            Some(_) => "stored",
+            None => "default",
+        }
+    };
+    let sources = AdminSettingsSources {
+        commission_bps: setting_source_i64(&stored_rows, COMMISSION_BPS_KEY, validate_commission_bps),
+        min_payout_poisha: setting_source_i64(&stored_rows, MIN_PAYOUT_KEY, validate_min_payout_poisha),
+        advance_percent_bps: setting_source_i64(&stored_rows, ADVANCE_PERCENT_BPS_KEY, validate_advance_bps),
+        advance_threshold_poisha: setting_source_i64(&stored_rows, ADVANCE_THRESHOLD_KEY, validate_advance_threshold),
+        kyc_payout_gate: if stored_rows.contains_key(KYC_PAYOUT_GATE_KEY) {
+            "stored"
+        } else {
+            "default"
+        },
+        promotion_price_per_day_poisha: setting_source_i64(&stored_rows, PROMOTION_PRICE_PER_DAY_KEY, validate_promotion_price_per_day),
+        subscription_price_pro_poisha: setting_source_i64(&stored_rows, SUBSCRIPTION_PRICE_PRO_KEY, validate_subscription_price),
+        subscription_price_business_poisha: setting_source_i64(&stored_rows, SUBSCRIPTION_PRICE_BUSINESS_KEY, validate_subscription_price),
+        plan_free_product_cap: setting_source_i64(&stored_rows, PLAN_FREE_PRODUCT_CAP_KEY, validate_plan_free_product_cap),
+        media_max_images_per_product: setting_source_i64(&stored_rows, crate::product_images::MEDIA_MAX_IMAGES_SETTING_KEY, domain::validate_media_max_images),
+        media_store_quota_mb: setting_source_i64(&stored_rows, crate::product_images::MEDIA_STORE_QUOTA_MB_SETTING_KEY, domain::validate_media_store_quota_mb),
+        delivery_days_inside_dhaka: delivery_source(domain::DELIVERY_DAYS_INSIDE_DHAKA_KEY),
+        delivery_days_dhaka_suburb: delivery_source(domain::DELIVERY_DAYS_DHAKA_SUBURB_KEY),
+        delivery_days_outside_dhaka: delivery_source(domain::DELIVERY_DAYS_OUTSIDE_DHAKA_KEY),
+        fulfillment_confirm_sla_hours: setting_source_i64(&stored_rows, FULFILLMENT_CONFIRM_SLA_HOURS_KEY, validate_fulfillment_sla_hours),
+        fulfillment_ship_sla_hours: setting_source_i64(&stored_rows, FULFILLMENT_SHIP_SLA_HOURS_KEY, validate_fulfillment_sla_hours),
+        shipment_aged_created_hours: aged_source("created"),
+        shipment_aged_picked_up_hours: aged_source("picked_up"),
+        shipment_aged_in_transit_hours: aged_source("in_transit"),
+        shipment_aged_out_for_delivery_hours: aged_source("out_for_delivery"),
+        shipment_aged_partial_delivered_hours: aged_source("partial_delivered"),
+        shipment_aged_return_in_transit_hours: aged_source("return_in_transit"),
+        shipment_aged_unknown_hours: aged_source("unknown"),
+        gift_card_default_validity_days: setting_source_i64(&stored_rows, GIFT_CARD_VALIDITY_SETTING_KEY, validate_gift_card_default_validity_days),
+    };
     AdminSettings {
         commission_bps: i64::from(effective_commission_bps(state).await),
         min_payout_poisha: effective_min_payout(state).await,
@@ -4034,7 +4194,18 @@ pub async fn get_settings(state: &AppState) -> AdminSettings {
         delivery_days_inside_dhaka: delivery_ranges[0].1,
         delivery_days_dhaka_suburb: delivery_ranges[1].1,
         delivery_days_outside_dhaka: delivery_ranges[2].1,
+        fulfillment_confirm_sla_hours: sla.confirm_hours,
+        fulfillment_ship_sla_hours: sla.ship_hours,
+        shipment_aged_created_hours: aged.created,
+        shipment_aged_picked_up_hours: aged.picked_up,
+        shipment_aged_in_transit_hours: aged.in_transit,
+        shipment_aged_out_for_delivery_hours: aged.out_for_delivery,
+        shipment_aged_partial_delivered_hours: aged.partial_delivered,
+        shipment_aged_return_in_transit_hours: aged.return_in_transit,
+        shipment_aged_unknown_hours: aged.unknown,
+        gift_card_default_validity_days: gift_card_validity,
         platform_name: PLATFORM_NAME,
+        sources,
     }
 }
 
@@ -4069,15 +4240,33 @@ async fn save_setting_text(
     Ok(())
 }
 
-/// Apply a settings patch: each provided field is validated by
-/// the same rules the readers enforce (commission via the domain
-/// validator, minimum payout via the range check) and upserted;
-/// absent fields keep their current effective value. Returns the
-/// new effective settings. Wave 28: all saves of one patch run
-/// in ONE transaction together with the audit row
-/// (`settings.update`, whose detail names the changed keys —
-/// never their values); a patch that changes nothing writes no
-/// audit row.
+/// Apply a settings patch (admin settings remake).
+///
+/// The remake's rules, in order:
+///
+/// - Settings writers are SERIALIZED by a transaction
+///   advisory lock (the categories precedent), so the
+///   before-values below cannot be overtaken mid-patch by
+///   another admin's save.
+/// - Every provided field is validated FIRST, by the same
+///   domain rule its reader enforces; one invalid field
+///   refuses the whole patch (400, bilingual) and nothing
+///   is saved.
+/// - A field is a CHANGE only when its value differs from
+///   the value currently in force. Unchanged fields are
+///   not rewritten, do not bump `updated_at`, and are not
+///   audited as changes. A patch that changes nothing —
+///   including an empty patch — is refused 409 (the
+///   categories/stores mutation canon).
+/// - The audit row (`settings.update`, in the same
+///   transaction) names the truly-changed keys in
+///   `changed_keys` and, since this remake, carries their
+///   old and new EFFECTIVE values in `changes`
+///   (`{key: {from, to}}`): the platform's money levers are
+///   policy numbers, not secrets, and the upsert storage
+///   keeps no history — without the values, the log could
+///   never say what a lever was or became (the payouts
+///   `{from, to}` precedent).
 pub async fn update_settings(
     state: &AppState,
     admin_id: Uuid,
@@ -4088,159 +4277,288 @@ pub async fn update_settings(
         .begin()
         .await
         .map_err(|e| ApiError::internal("begin settings update", e))?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind("platform_settings")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("lock settings update", e))?;
+    // The values in force before this patch, resolved after
+    // the lock is held: the diff and the audit row's `from`
+    // values both read from this snapshot.
+    let before = get_settings(state).await;
+
+    // The plain-integer fields, in audit order: key,
+    // provided value, value in force, the domain rule the
+    // reader enforces, and the bilingual refusal.
+    let sla_error = |key: &str| -> String {
+        format!(
+            "{key} must be between 1 and 720 — এই সীমা ১ থেকে ৭২০ ঘণ্টার মধ্যে হতে হবে"
+        )
+    };
+    let numeric: [(
+        &str,
+        Option<i64>,
+        i64,
+        fn(i64) -> bool,
+        String,
+    ); 20] = [
+        (
+            COMMISSION_BPS_KEY,
+            input.commission_bps,
+            before.commission_bps,
+            validate_commission_bps,
+            "commission_bps must be between 0 and 3000 — কমিশন ০ থেকে ৩০০০ bps-এর মধ্যে হতে হবে"
+                .to_string(),
+        ),
+        (
+            MIN_PAYOUT_KEY,
+            input.min_payout_poisha,
+            before.min_payout_poisha,
+            validate_min_payout_poisha,
+            "min_payout_poisha must be between 0 and 10000000 — সর্বনিম্ন পে-আউট ০ থেকে ১০০০০০০০ পয়সার মধ্যে হতে হবে"
+                .to_string(),
+        ),
+        (
+            ADVANCE_PERCENT_BPS_KEY,
+            input.advance_percent_bps,
+            before.advance_percent_bps,
+            validate_advance_bps,
+            "advance_percent_bps must be between 0 and 10000 — অগ্রিমের হার ০ থেকে ১০০০০ bps-এর মধ্যে হতে হবে"
+                .to_string(),
+        ),
+        (
+            ADVANCE_THRESHOLD_KEY,
+            input.advance_threshold_poisha,
+            before.advance_threshold_poisha,
+            validate_advance_threshold,
+            "advance_threshold_poisha must be 0 or more — অগ্রিমের থ্রেশহোল্ড ০ বা তার বেশি হতে হবে"
+                .to_string(),
+        ),
+        (
+            PROMOTION_PRICE_PER_DAY_KEY,
+            input.promotion_price_per_day_poisha,
+            before.promotion_price_per_day_poisha,
+            validate_promotion_price_per_day,
+            "promotion_price_per_day_poisha must be between 1 and 10000000 — প্রমোশনের দৈনিক দাম ১ থেকে ১০০০০০০০ পয়সার মধ্যে হতে হবে"
+                .to_string(),
+        ),
+        (
+            SUBSCRIPTION_PRICE_PRO_KEY,
+            input.subscription_price_pro_poisha,
+            before.subscription_price_pro_poisha,
+            validate_subscription_price,
+            "subscription_price_pro_poisha must be between 1 and 10000000 — সাবস্ক্রিপশনের দাম ১ থেকে ১০০০০০০০ পয়সার মধ্যে হতে হবে"
+                .to_string(),
+        ),
+        (
+            SUBSCRIPTION_PRICE_BUSINESS_KEY,
+            input.subscription_price_business_poisha,
+            before.subscription_price_business_poisha,
+            validate_subscription_price,
+            "subscription_price_business_poisha must be between 1 and 10000000 — সাবস্ক্রিপশনের দাম ১ থেকে ১০০০০০০০ পয়সার মধ্যে হতে হবে"
+                .to_string(),
+        ),
+        (
+            crate::product_images::MEDIA_MAX_IMAGES_SETTING_KEY,
+            input.media_max_images_per_product,
+            before.media_max_images_per_product,
+            domain::validate_media_max_images,
+            "media_max_images_per_product must be between 1 and 50 — পণ্যপ্রতি ছবির সীমা ১ থেকে ৫০-এর মধ্যে হতে হবে"
+                .to_string(),
+        ),
+        (
+            crate::product_images::MEDIA_STORE_QUOTA_MB_SETTING_KEY,
+            input.media_store_quota_mb,
+            before.media_store_quota_mb,
+            domain::validate_media_store_quota_mb,
+            "media_store_quota_mb must be between 10 and 102400 — স্টোরের মিডিয়া কোটা ১০ থেকে ১০২৪০০ MB-এর মধ্যে হতে হবে"
+                .to_string(),
+        ),
+        (
+            PLAN_FREE_PRODUCT_CAP_KEY,
+            input.plan_free_product_cap,
+            before.plan_free_product_cap,
+            validate_plan_free_product_cap,
+            "plan_free_product_cap must be between 0 and 1000000 — ফ্রি প্ল্যানের পণ্যের সীমা ০ থেকে ১০০০০০০-এর মধ্যে হতে হবে"
+                .to_string(),
+        ),
+        (
+            FULFILLMENT_CONFIRM_SLA_HOURS_KEY,
+            input.fulfillment_confirm_sla_hours,
+            before.fulfillment_confirm_sla_hours,
+            validate_fulfillment_sla_hours,
+            sla_error(FULFILLMENT_CONFIRM_SLA_HOURS_KEY),
+        ),
+        (
+            FULFILLMENT_SHIP_SLA_HOURS_KEY,
+            input.fulfillment_ship_sla_hours,
+            before.fulfillment_ship_sla_hours,
+            validate_fulfillment_sla_hours,
+            sla_error(FULFILLMENT_SHIP_SLA_HOURS_KEY),
+        ),
+        (
+            domain::SHIPMENT_AGED_CREATED_HOURS_KEY,
+            input.shipment_aged_created_hours,
+            before.shipment_aged_created_hours,
+            validate_fulfillment_sla_hours,
+            sla_error(domain::SHIPMENT_AGED_CREATED_HOURS_KEY),
+        ),
+        (
+            domain::SHIPMENT_AGED_PICKED_UP_HOURS_KEY,
+            input.shipment_aged_picked_up_hours,
+            before.shipment_aged_picked_up_hours,
+            validate_fulfillment_sla_hours,
+            sla_error(domain::SHIPMENT_AGED_PICKED_UP_HOURS_KEY),
+        ),
+        (
+            domain::SHIPMENT_AGED_IN_TRANSIT_HOURS_KEY,
+            input.shipment_aged_in_transit_hours,
+            before.shipment_aged_in_transit_hours,
+            validate_fulfillment_sla_hours,
+            sla_error(domain::SHIPMENT_AGED_IN_TRANSIT_HOURS_KEY),
+        ),
+        (
+            domain::SHIPMENT_AGED_OUT_FOR_DELIVERY_HOURS_KEY,
+            input.shipment_aged_out_for_delivery_hours,
+            before.shipment_aged_out_for_delivery_hours,
+            validate_fulfillment_sla_hours,
+            sla_error(domain::SHIPMENT_AGED_OUT_FOR_DELIVERY_HOURS_KEY),
+        ),
+        (
+            domain::SHIPMENT_AGED_PARTIAL_DELIVERED_HOURS_KEY,
+            input.shipment_aged_partial_delivered_hours,
+            before.shipment_aged_partial_delivered_hours,
+            validate_fulfillment_sla_hours,
+            sla_error(domain::SHIPMENT_AGED_PARTIAL_DELIVERED_HOURS_KEY),
+        ),
+        (
+            domain::SHIPMENT_AGED_RETURN_IN_TRANSIT_HOURS_KEY,
+            input.shipment_aged_return_in_transit_hours,
+            before.shipment_aged_return_in_transit_hours,
+            validate_fulfillment_sla_hours,
+            sla_error(domain::SHIPMENT_AGED_RETURN_IN_TRANSIT_HOURS_KEY),
+        ),
+        (
+            domain::SHIPMENT_AGED_UNKNOWN_HOURS_KEY,
+            input.shipment_aged_unknown_hours,
+            before.shipment_aged_unknown_hours,
+            validate_fulfillment_sla_hours,
+            sla_error(domain::SHIPMENT_AGED_UNKNOWN_HOURS_KEY),
+        ),
+        (
+            GIFT_CARD_VALIDITY_SETTING_KEY,
+            input.gift_card_default_validity_days,
+            before.gift_card_default_validity_days,
+            validate_gift_card_default_validity_days,
+            "gift_card_default_validity_days must be between 1 and 3650 — গিফট কার্ডের ডিফল্ট মেয়াদ ১ থেকে ৩৬৫০ দিনের মধ্যে হতে হবে"
+                .to_string(),
+        ),
+    ];
+    // Validate everything before saving anything.
+    for (_, provided, _, valid, error) in &numeric {
+        if let Some(value) = provided {
+            if !(*valid)(*value) {
+                return Err(ApiError::bad_request(error.clone()));
+            }
+        }
+    }
+    // The delivery ranges validate through their domain
+    // rule (its errors are already bilingual).
+    for range in [
+        input.delivery_days_inside_dhaka,
+        input.delivery_days_dhaka_suburb,
+        input.delivery_days_outside_dhaka,
+    ] {
+        if let Some((min_days, max_days)) = range {
+            domain::validate_delivery_day_range(min_days, max_days)
+                .map_err(ApiError::bad_request)?;
+        }
+    }
+
     let mut changed_keys: Vec<&str> = Vec::new();
-    if let Some(bps) = input.commission_bps {
-        if !validate_commission_bps(bps) {
-            return Err(ApiError::bad_request(
-                "commission_bps must be between 0 and 3000",
-            ));
+    let mut changes = serde_json::Map::new();
+    for (key, provided, before_value, _, _) in &numeric {
+        if let Some(value) = provided {
+            if *value != *before_value {
+                save_setting(&mut *tx, key, *value).await?;
+                changed_keys.push(key);
+                changes.insert(
+                    (*key).to_string(),
+                    serde_json::json!({ "from": before_value, "to": value }),
+                );
+            }
         }
-        save_setting(&mut *tx, COMMISSION_BPS_KEY, bps).await?;
-        changed_keys.push(COMMISSION_BPS_KEY);
-    }
-    if let Some(min_payout) = input.min_payout_poisha {
-        if !valid_min_payout_setting(min_payout) {
-            return Err(ApiError::bad_request(
-                "min_payout_poisha must be between 0 and 10000000",
-            ));
-        }
-        save_setting(&mut *tx, MIN_PAYOUT_KEY, min_payout).await?;
-        changed_keys.push(MIN_PAYOUT_KEY);
-    }
-    if let Some(advance_bps) = input.advance_percent_bps {
-        if !validate_advance_bps(advance_bps) {
-            return Err(ApiError::bad_request(
-                "advance_percent_bps must be between 0 and 10000",
-            ));
-        }
-        save_setting(&mut *tx, ADVANCE_PERCENT_BPS_KEY, advance_bps).await?;
-        changed_keys.push(ADVANCE_PERCENT_BPS_KEY);
-    }
-    if let Some(advance_threshold) = input.advance_threshold_poisha {
-        if !validate_advance_threshold(advance_threshold) {
-            return Err(ApiError::bad_request(
-                "advance_threshold_poisha must be 0 or more",
-            ));
-        }
-        save_setting(&mut *tx, ADVANCE_THRESHOLD_KEY, advance_threshold).await?;
-        changed_keys.push(ADVANCE_THRESHOLD_KEY);
     }
     if let Some(kyc_gate) = input.kyc_payout_gate {
-        save_setting_text(
-            &mut *tx,
-            KYC_PAYOUT_GATE_KEY,
-            if kyc_gate { "on" } else { "off" },
-        )
-        .await?;
-        changed_keys.push(KYC_PAYOUT_GATE_KEY);
-    }
-    if let Some(promotion_price) = input.promotion_price_per_day_poisha {
-        if !validate_promotion_price_per_day(promotion_price) {
-            return Err(ApiError::bad_request(
-                "promotion_price_per_day_poisha must be between 1 and 10000000",
-            ));
+        if kyc_gate != before.kyc_payout_gate {
+            save_setting_text(
+                &mut *tx,
+                KYC_PAYOUT_GATE_KEY,
+                if kyc_gate { "on" } else { "off" },
+            )
+            .await?;
+            changed_keys.push(KYC_PAYOUT_GATE_KEY);
+            changes.insert(
+                KYC_PAYOUT_GATE_KEY.to_string(),
+                serde_json::json!({ "from": before.kyc_payout_gate, "to": kyc_gate }),
+            );
         }
-        save_setting(&mut *tx, PROMOTION_PRICE_PER_DAY_KEY, promotion_price).await?;
-        changed_keys.push(PROMOTION_PRICE_PER_DAY_KEY);
     }
-    if let Some(pro_price) = input.subscription_price_pro_poisha {
-        if !validate_subscription_price(pro_price) {
-            return Err(ApiError::bad_request(
-                "subscription_price_pro_poisha must be between 1 and 10000000",
-            ));
-        }
-        save_setting(&mut *tx, SUBSCRIPTION_PRICE_PRO_KEY, pro_price).await?;
-        changed_keys.push(SUBSCRIPTION_PRICE_PRO_KEY);
-    }
-    if let Some(business_price) = input.subscription_price_business_poisha {
-        if !validate_subscription_price(business_price) {
-            return Err(ApiError::bad_request(
-                "subscription_price_business_poisha must be between 1 and 10000000",
-            ));
-        }
-        save_setting(&mut *tx, SUBSCRIPTION_PRICE_BUSINESS_KEY, business_price).await?;
-        changed_keys.push(SUBSCRIPTION_PRICE_BUSINESS_KEY);
-    }
-    if let Some(max_images) = input.media_max_images_per_product {
-        if !domain::validate_media_max_images(max_images) {
-            return Err(ApiError::bad_request(
-                "media_max_images_per_product must be between 1 and 50",
-            ));
-        }
-        save_setting(
-            &mut *tx,
-            crate::product_images::MEDIA_MAX_IMAGES_SETTING_KEY,
-            max_images,
-        )
-        .await?;
-        changed_keys.push(crate::product_images::MEDIA_MAX_IMAGES_SETTING_KEY);
-    }
-    if let Some(quota_mb) = input.media_store_quota_mb {
-        if !domain::validate_media_store_quota_mb(quota_mb) {
-            return Err(ApiError::bad_request(
-                "media_store_quota_mb must be between 10 and 102400",
-            ));
-        }
-        save_setting(
-            &mut *tx,
-            crate::product_images::MEDIA_STORE_QUOTA_MB_SETTING_KEY,
-            quota_mb,
-        )
-        .await?;
-        changed_keys.push(crate::product_images::MEDIA_STORE_QUOTA_MB_SETTING_KEY);
-    }
-    if let Some(free_cap) = input.plan_free_product_cap {
-        if !validate_plan_free_product_cap(free_cap) {
-            return Err(ApiError::bad_request(
-                "plan_free_product_cap must be between 0 and 1000000",
-            ));
-        }
-        save_setting(&mut *tx, PLAN_FREE_PRODUCT_CAP_KEY, free_cap).await?;
-        changed_keys.push(PLAN_FREE_PRODUCT_CAP_KEY);
-    }
-    // Wave 54: the three delivery-time estimate ranges.
-    // Each is validated by the domain rule and stored in
-    // its `"<min>-<max>"` text form under its zone key —
-    // the estimate endpoint resolves them back through
-    // the same domain parser.
-    for (range, key) in [
+    // The three delivery-time estimate ranges, stored in
+    // their `"<min>-<max>"` text form under the zone key.
+    for (range, key, before_range) in [
         (
             input.delivery_days_inside_dhaka,
             domain::DELIVERY_DAYS_INSIDE_DHAKA_KEY,
+            before.delivery_days_inside_dhaka,
         ),
         (
             input.delivery_days_dhaka_suburb,
             domain::DELIVERY_DAYS_DHAKA_SUBURB_KEY,
+            before.delivery_days_dhaka_suburb,
         ),
         (
             input.delivery_days_outside_dhaka,
             domain::DELIVERY_DAYS_OUTSIDE_DHAKA_KEY,
+            before.delivery_days_outside_dhaka,
         ),
     ] {
         if let Some((min_days, max_days)) = range {
-            let (min_days, max_days) =
-                domain::validate_delivery_day_range(min_days, max_days)
-                    .map_err(ApiError::bad_request)?;
-            save_setting_text(
-                &mut *tx,
-                key,
-                &domain::format_delivery_day_range(min_days, max_days),
-            )
-            .await?;
-            changed_keys.push(key);
+            if (min_days, max_days) != before_range {
+                save_setting_text(
+                    &mut *tx,
+                    key,
+                    &domain::format_delivery_day_range(min_days, max_days),
+                )
+                .await?;
+                changed_keys.push(key);
+                changes.insert(
+                    key.to_string(),
+                    serde_json::json!({
+                        "from": [before_range.0, before_range.1],
+                        "to": [min_days, max_days],
+                    }),
+                );
+            }
         }
     }
-    if !changed_keys.is_empty() {
-        record_admin_action(
-            &mut *tx,
-            admin_id,
-            "settings.update",
-            "platform_settings",
-            None,
-            Some(serde_json::json!({ "changed_keys": changed_keys })),
-        )
-        .await?;
+    if changed_keys.is_empty() {
+        return Err(ApiError::conflict(
+            "the patch changes nothing — এই হালনাগাদে কিছুই বদলায়নি",
+        ));
     }
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "settings.update",
+        "platform_settings",
+        None,
+        Some(serde_json::json!({
+            "changed_keys": changed_keys,
+            "changes": changes,
+        })),
+    )
+    .await?;
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("commit settings update", e))?;
@@ -4453,6 +4771,36 @@ pub struct UpdateSettingsInput {
     /// Wave 54: outside-Dhaka delivery-time estimate
     /// override, [earliest, latest] days.
     pub delivery_days_outside_dhaka: Option<(i64, i64)>,
+    /// Fulfillment confirm SLA override in hours (Wave 40
+    /// key, writable since the admin settings remake),
+    /// validated by the domain SLA rule (1..=720).
+    pub fulfillment_confirm_sla_hours: Option<i64>,
+    /// Fulfillment ship SLA override in hours (Wave 40
+    /// key, writable since the admin settings remake).
+    pub fulfillment_ship_sla_hours: Option<i64>,
+    /// Shipment aged threshold override for `created`, in
+    /// hours (writable since the admin settings remake),
+    /// validated by the domain SLA rule (1..=720).
+    pub shipment_aged_created_hours: Option<i64>,
+    /// Aged threshold override for `picked_up`, in hours.
+    pub shipment_aged_picked_up_hours: Option<i64>,
+    /// Aged threshold override for `in_transit`, in hours.
+    pub shipment_aged_in_transit_hours: Option<i64>,
+    /// Aged threshold override for `out_for_delivery`, in
+    /// hours.
+    pub shipment_aged_out_for_delivery_hours: Option<i64>,
+    /// Aged threshold override for `partial_delivered`, in
+    /// hours.
+    pub shipment_aged_partial_delivered_hours: Option<i64>,
+    /// Aged threshold override for `return_in_transit`, in
+    /// hours.
+    pub shipment_aged_return_in_transit_hours: Option<i64>,
+    /// Aged threshold override for `unknown`, in hours.
+    pub shipment_aged_unknown_hours: Option<i64>,
+    /// Gift-card default validity override in days (Wave
+    /// 60 key, writable since the admin settings remake),
+    /// validated by the domain rule (1..=3650).
+    pub gift_card_default_validity_days: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------

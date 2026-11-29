@@ -226,6 +226,17 @@ startup env, which beats the built-in default — the full list is
   `subscription_price_business_poisha`, `plan_free_product_cap`
   (Waves 26/36) — review before enabling promotions/subscriptions
   commercially.
+- Since the admin settings remake, the page also governs the
+  media pair (`media_max_images_per_product`,
+  `media_store_quota_mb`), the three delivery-estimate ranges
+  (`delivery_days_inside_dhaka`, `delivery_days_dhaka_suburb`,
+  `delivery_days_outside_dhaka` — buyer-facing estimates only,
+  never charges), the seven shipment aged thresholds
+  (`shipment_aged_*_hours`) and
+  `gift_card_default_validity_days` — 24 keys in all, each shown
+  with its source (stored override vs default). Saves are
+  diffs: a patch that changes nothing is refused, and every
+  real change is audited with its old and new values.
 
 ## 5. Go-live sequence
 

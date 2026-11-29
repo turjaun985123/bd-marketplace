@@ -4847,6 +4847,12 @@ export interface AdminSettings {
    * the effective value new promotions are charged at.
    */
   promotion_price_per_day_poisha: number;
+  /** Pro plan price in poisha per period (Wave 36). */
+  subscription_price_pro_poisha: number;
+  /** Business plan price in poisha per period (Wave 36). */
+  subscription_price_business_poisha: number;
+  /** Free-plan product cap (Wave 36); 0 freezes free-plan creation. */
+  plan_free_product_cap: number;
   /** Per-product image cap (Wave 51 extension). */
   media_max_images_per_product: number;
   /** Per-store media quota in megabytes (Wave 51 extension). */
@@ -4857,7 +4863,62 @@ export interface AdminSettings {
   delivery_days_dhaka_suburb: [number, number];
   /** Outside Dhaka delivery-time estimate (Wave 54): [earliest, latest] days. */
   delivery_days_outside_dhaka: [number, number];
+  /** Fulfillment confirm SLA in hours (Wave 40 key, settings-remake exposed). */
+  fulfillment_confirm_sla_hours: number;
+  /** Fulfillment ship SLA in hours (Wave 40 key, settings-remake exposed). */
+  fulfillment_ship_sla_hours: number;
+  /** Admin shipments aged threshold for `created`, hours. */
+  shipment_aged_created_hours: number;
+  /** Admin shipments aged threshold for `picked_up`, hours. */
+  shipment_aged_picked_up_hours: number;
+  /** Admin shipments aged threshold for `in_transit`, hours. */
+  shipment_aged_in_transit_hours: number;
+  /** Admin shipments aged threshold for `out_for_delivery`, hours. */
+  shipment_aged_out_for_delivery_hours: number;
+  /** Admin shipments aged threshold for `partial_delivered`, hours. */
+  shipment_aged_partial_delivered_hours: number;
+  /** Admin shipments aged threshold for `return_in_transit`, hours. */
+  shipment_aged_return_in_transit_hours: number;
+  /** Admin shipments aged threshold for `unknown`, hours. */
+  shipment_aged_unknown_hours: number;
+  /** Default gift-card validity in days (Wave 60 key, settings-remake exposed). */
+  gift_card_default_validity_days: number;
   platform_name: string;
+  /**
+   * Per-field source (admin settings remake): "stored" when a
+   * valid platform_settings row drives the value, "default"
+   * when it falls back to the startup value or built-in
+   * constant.
+   */
+  sources: AdminSettingsSources;
+}
+
+/** The source map of {@link AdminSettings} — one entry per tunable field. */
+export interface AdminSettingsSources {
+  commission_bps: string;
+  min_payout_poisha: string;
+  advance_percent_bps: string;
+  advance_threshold_poisha: string;
+  kyc_payout_gate: string;
+  promotion_price_per_day_poisha: string;
+  subscription_price_pro_poisha: string;
+  subscription_price_business_poisha: string;
+  plan_free_product_cap: string;
+  media_max_images_per_product: string;
+  media_store_quota_mb: string;
+  delivery_days_inside_dhaka: string;
+  delivery_days_dhaka_suburb: string;
+  delivery_days_outside_dhaka: string;
+  fulfillment_confirm_sla_hours: string;
+  fulfillment_ship_sla_hours: string;
+  shipment_aged_created_hours: string;
+  shipment_aged_picked_up_hours: string;
+  shipment_aged_in_transit_hours: string;
+  shipment_aged_out_for_delivery_hours: string;
+  shipment_aged_partial_delivered_hours: string;
+  shipment_aged_return_in_transit_hours: string;
+  shipment_aged_unknown_hours: string;
+  gift_card_default_validity_days: string;
 }
 
 /** GET /v1/admin/overview — platform metrics for the stat cards. */
@@ -5831,11 +5892,24 @@ export function updateAdminSettings(
     advance_threshold_poisha?: number;
     kyc_payout_gate?: boolean;
     promotion_price_per_day_poisha?: number;
+    subscription_price_pro_poisha?: number;
+    subscription_price_business_poisha?: number;
+    plan_free_product_cap?: number;
     media_max_images_per_product?: number;
     media_store_quota_mb?: number;
     delivery_days_inside_dhaka?: [number, number];
     delivery_days_dhaka_suburb?: [number, number];
     delivery_days_outside_dhaka?: [number, number];
+    fulfillment_confirm_sla_hours?: number;
+    fulfillment_ship_sla_hours?: number;
+    shipment_aged_created_hours?: number;
+    shipment_aged_picked_up_hours?: number;
+    shipment_aged_in_transit_hours?: number;
+    shipment_aged_out_for_delivery_hours?: number;
+    shipment_aged_partial_delivered_hours?: number;
+    shipment_aged_return_in_transit_hours?: number;
+    shipment_aged_unknown_hours?: number;
+    gift_card_default_validity_days?: number;
   }
 ): Promise<AdminSettings> {
   return call("/v1/admin/settings", { method: "PUT", token, body: patch });

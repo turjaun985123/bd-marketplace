@@ -1195,8 +1195,9 @@ pub struct BulkUploadResult {
 /// guard, quota, cap) and lands or fails on its own —
 /// the answer names every failure with its reason, so a
 /// seller fixing one bad file never re-uploads the good
-/// ones. A file count above the product's image cap is
-/// not pre-refused: files land until the cap, the rest
+/// ones. A batch larger than the effective per-product
+/// cap is refused up front (it could never fully land);
+/// at or under it, files land until the cap and the rest
 /// fail with the cap's message.
 pub async fn upload_product_images_bulk(
     state: &AppState,
@@ -1209,13 +1210,19 @@ pub async fn upload_product_images_bulk(
             "the bulk upload has no files — কোনো ফাইল পাওয়া যায়নি",
         ));
     }
-    if files.len() > MAX_IMAGES_PER_PRODUCT as usize {
+    let pool = state.require_pool()?;
+    // Admin settings remake: the batch ceiling is the
+    // EFFECTIVE per-product cap, not the compiled default —
+    // a cap the admin raised must be reachable in one
+    // batch, and a lowered one binds batches too (the
+    // per-file path enforces it per product either way).
+    let max_batch = effective_media_limits(pool).await.max_images_per_product;
+    if files.len() > max_batch as usize {
         return Err(ApiError::bad_request(format!(
-            "a bulk upload carries at most {MAX_IMAGES_PER_PRODUCT} files — \
-             একবারে সর্বোচ্চ {MAX_IMAGES_PER_PRODUCT}টি ফাইল"
+            "a bulk upload carries at most {max_batch} files — \
+             একবারে সর্বোচ্চ {max_batch}টি ফাইল"
         )));
     }
-    let pool = state.require_pool()?;
     catalog_product(pool, user, product_id).await?;
     let mut created = Vec::new();
     let mut failed = Vec::new();
@@ -2406,10 +2413,12 @@ pub async fn attach_product_images_from_urls(
     product_id: Uuid,
     urls: Vec<String>,
 ) -> Result<BulkAttachOutcome, ApiError> {
-    if urls.len() as i64 > domain::MAX_IMAGES_PER_PRODUCT {
+    // Admin settings remake: same rule as the bulk upload —
+    // the batch ceiling is the EFFECTIVE per-product cap.
+    let max_batch = effective_media_limits(pool).await.max_images_per_product;
+    if urls.len() as i64 > max_batch {
         return Err(ApiError::bad_request(format!(
-            "too many URLs in one batch (max {})",
-            domain::MAX_IMAGES_PER_PRODUCT
+            "too many URLs in one batch (max {max_batch})"
         )));
     }
     let mut outcome = BulkAttachOutcome {

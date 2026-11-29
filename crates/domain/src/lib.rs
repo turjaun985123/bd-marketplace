@@ -1404,6 +1404,21 @@ pub fn mask_phone(phone: &str) -> String {
 /// worth, so earnings accumulate until they cross this floor.
 pub const MIN_PAYOUT_POISHA: i64 = 50_000;
 
+/// Highest minimum-payout setting an admin may store
+/// (100,000 taka). The ceiling exists so a typo cannot price
+/// every seller out of ever being paid; zero is allowed (no
+/// minimum). Lives in the domain since the admin settings
+/// remake, beside the other settings bounds.
+pub const MAX_MIN_PAYOUT_POISHA: i64 = 10_000_000;
+
+/// Is `value` a storable minimum-payout setting? The same
+/// rule gates the admin settings endpoint and the read-back
+/// of a stored setting, so an out-of-range row is ignored
+/// rather than applied.
+pub fn validate_min_payout_poisha(value: i64) -> bool {
+    (0..=MAX_MIN_PAYOUT_POISHA).contains(&value)
+}
+
 /// The actions a store role may be asked to perform (Wave 34).
 /// Every seller surface names exactly one of these; the matrix
 /// in [`store_role_can`] decides who may do it.
@@ -11055,6 +11070,16 @@ pub const GIFT_CARD_MAX_VALIDITY_DAYS: i64 = 3_650;
 /// valid day count (the `platform_setting_i64` precedent).
 pub const GIFT_CARD_VALIDITY_SETTING_KEY: &str = "gift_card_default_validity_days";
 
+/// Is `days` a legal gift-card DEFAULT validity (admin
+/// settings remake)? The same range an issuer may pick for
+/// one card — at least a day, at most
+/// [`GIFT_CARD_MAX_VALIDITY_DAYS`]. The rule gates the admin
+/// settings endpoint and the read-back of a stored setting,
+/// so an out-of-range row is ignored rather than applied.
+pub fn validate_gift_card_default_validity_days(days: i64) -> bool {
+    (1..=GIFT_CARD_MAX_VALIDITY_DAYS).contains(&days)
+}
+
 /// How far ahead the worker's expiry sweep looks (Wave 60
 /// extension): a card expiring within this many days, still
 /// holding a balance and not yet reminded about, earns its
@@ -13297,6 +13322,25 @@ mod tests {
         assert!(!validate_commission_bps(5_000));
         assert!(!validate_commission_bps(10_000));
         assert!(!validate_commission_bps(-1));
+    }
+
+    #[test]
+    fn min_payout_and_gift_card_validity_validation() {
+        assert!(validate_min_payout_poisha(0));
+        assert!(validate_min_payout_poisha(50_000));
+        assert!(validate_min_payout_poisha(MAX_MIN_PAYOUT_POISHA));
+        assert!(!validate_min_payout_poisha(MAX_MIN_PAYOUT_POISHA + 1));
+        assert!(!validate_min_payout_poisha(-1));
+        assert!(validate_gift_card_default_validity_days(1));
+        assert!(validate_gift_card_default_validity_days(365));
+        assert!(validate_gift_card_default_validity_days(
+            GIFT_CARD_MAX_VALIDITY_DAYS
+        ));
+        assert!(!validate_gift_card_default_validity_days(0));
+        assert!(!validate_gift_card_default_validity_days(
+            GIFT_CARD_MAX_VALIDITY_DAYS + 1
+        ));
+        assert!(!validate_gift_card_default_validity_days(-30));
     }
 
     #[test]

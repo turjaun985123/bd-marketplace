@@ -1832,7 +1832,7 @@ miss one that committed:
 | `payout.approve` / `payout.reject` / `payout.mark_paid` | payout id | the payout transition (detail: `{from, to}`, plus `note` on a rejection — required since the admin payouts remake — and `payment_reference` on a mark-paid; account numbers and phones are never written to the log) |
 | `store.suspend` / `store.reactivate` | store id | the store status change |
 | `product.takedown` / `product.restore` | product id | the admin product takedown flag (since the admin products remake; detail: takedown `{reason, store_id, previous_status}`, restore `{note, previous_reason, previous_hidden_by}` — the reason is REQUIRED in both directions and restore preserves the outgoing reason + hider because restoring clears them from the row). This row and the `shipment.refresh` row below were written by code and documented in the API module from their remakes on, but missing from this table and from the audit page's filters until the admin audit remake registered them in both |
-| `settings.update` | — | the settings patch (detail: `{changed_keys}` — key NAMES only, never values; a no-op patch writes no row) |
+| `settings.update` | — | the settings patch (detail: `{changed_keys, changes}` — since the admin settings remake, `changed_keys` names only keys whose value ACTUALLY changed, and `changes` carries each one's old and new effective value `{from, to}`: settings values are platform policy numbers, not secrets, and the upsert storage keeps no history, so this row is the only record of what a lever was and became. A patch that changes nothing is refused 409 and writes no row) |
 | `verification.approve` / `verification.reject` | store id | the KYC decision (detail: the granted tier, resp. the reviewer note the seller reads; since the admin verifications remake also `document_present`, `no_document_override` and the decided `version`) |
 | `verification.view_full_nid` | store id | the audited full-NID reveal (detail: `{reason, nid_last4, status}` — the admin's stated reason; the full number is NEVER a detail value) |
 | `qna.hide` / `qna.unhide` | question id | the ADMIN Q&A moderation endpoints only — a seller hiding a question on their own product is not audited |
@@ -1851,8 +1851,14 @@ miss one that committed:
 
 The read side identifies the acting admin by MASKED
 phone only. What is never logged: any secret value
-(JWT secret, gateway credentials), OTP codes, full NID
-numbers, and setting values.
+(JWT secret, gateway credentials), OTP codes, and full
+NID numbers. Setting values are the one deliberate
+exception since the admin settings remake: they are
+platform policy numbers (a commission rate, a payout
+floor), never secrets, and the `settings.update` row
+records each changed key's old and new effective value
+so a money change can be reconstructed — see the
+settings remake note below.
 
 **Honest limits:** the throttle is per PHONE, not
 per IP — an attacker rotating through many numbers is
@@ -1941,6 +1947,83 @@ and pages) the expanded detail is the surviving
 record and renders in full. There is still no
 retention or archival: the log grows by design, one
 row per consequential admin action.
+
+**Admin settings remake.** The settings surface
+governs 24 `platform_settings` keys, and the census
+behind this remake verified every one of them LIVE:
+each is read from the database at the moment of use
+(checkout, payout creation and approval, promotion and
+subscription purchase, the worker's renewal sweep,
+image upload/attach, the delivery estimate, the
+fulfillment queues, gift-card issuance) — no key is
+dead, and no money key is cached at boot; the
+environment/startup layer is only the fallback a key
+uses until a row exists. The ten keys the endpoint
+could not write (the fulfillment SLA pair, the seven
+shipment aged thresholds, the gift-card default
+validity) are exposed now — the follow-up the
+shipments note above named — through the same
+`settings.update` action, validated by the same domain
+rules their readers enforce (the SLA rule, 1..=720,
+also gates the aged thresholds; gift-card validity
+gained a domain validator, 1..=3650, and the minimum
+payout's rule moved into the domain beside the other
+settings bounds). **What changed:** (1) the GET now
+returns a per-field `sources` map — `"stored"` when a
+valid row drives the value, `"default"` when it falls
+back — decided by the same parse-and-validate rule
+each reader applies, so the badge can never claim an
+override the platform ignores; (2) a save is a true
+DIFF — provided fields are all validated first (400,
+bilingual, nothing saved), only fields whose value
+differs from the value in force are written, and a
+patch that changes nothing (including an empty patch)
+is refused 409 with the categories message; settings
+writers are serialized by a transaction advisory lock
+so a recorded `from` value cannot be overtaken
+mid-patch; (3) the audit row's detail is
+`{changed_keys, changes}` with each changed key's old
+and new EFFECTIVE values — superseding the Wave 28
+names-only contract (its one assertion was updated to
+the new contract; the values are policy numbers, and
+without them a commission change could never be
+reconstructed, the accountability hole the payouts
+`{from, to}` precedent already closed for payouts);
+(4) the media batch pre-checks (bulk upload, bulk URL
+attach) read the EFFECTIVE per-product cap instead of
+the compiled constant — a raised cap is now reachable
+in one batch, as the settings page always implied;
+(5) the page is rebuilt: grouped sections for all 24
+keys, source badges, unmistakable units (percent with
+the bps equivalent, taka with the poisha equivalent),
+per-key help stating the effect and its timing, a
+changes panel listing old → new before saving, only
+changed fields sent, an empty input is an error rather
+than a silent 0, and a load failure is an error state
+with retry — never an editable empty form. All money
+keys remain PROSPECTIVE, pinned by test: orders keep
+the commission snapshot they were placed with.
+**Not built, deliberately:** clearing an override back
+to the default from the API (an admin can always set
+the explicit default value; true row deletion stays a
+SQL operation, documented here as the known limit —
+note a stored row permanently shadows its environment
+fallback until then); the API-key rate limit stays
+environment-only (it is deployment configuration like
+the payment/courier credentials, which stay OUT of
+settings by design); and no notification fires on a
+settings change — no such kind exists, so a commission
+or gate change is silent to sellers except through the
+manual platform announcement; the seller dashboard's
+minimum-payout copy and the image uploader's count
+still hardcode the ৳500 / 12 defaults, and the
+Facebook import still bypasses the free-plan product
+cap — all three are flagged cross-surface findings for
+their own surfaces, not fixed here. The
+`advance_threshold_poisha` rule stays floor-only (any
+non-negative value, no ceiling) by review: the domain
+rule gates reading and writing identically, and adding
+a ceiling would invalidate previously stored rows.
 
 **Real (Wave 29):** the notification outbox + a real
 worker. A new workspace crate (`crates/notify`) owns the
@@ -5177,9 +5260,12 @@ the detail, and one action:
   shipment whose receipt number was edited after its
   last status change can surface in the aged queue
   slightly late, never with a wrong displayed age.
-  Editing the thresholds in the settings UI is a named
-  follow-up for the settings remake (the fulfillment
-  SLA pair is in the same state). Migration 0080 adds
+  Editing the thresholds in the settings UI was the
+  named follow-up this note left for the settings
+  remake; the admin settings remake closed it — the
+  aged thresholds and the fulfillment SLA pair are
+  editable on the settings page now (see the settings
+  remake note). Migration 0080 adds
   the queue's indexes.
 - **The poller rotates now.** `refresh_stale_shipments`
   selects on `COALESCE(last_polled_at, updated_at)`:

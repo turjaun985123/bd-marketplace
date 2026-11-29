@@ -508,9 +508,17 @@ async fn wave28_security_hardening_and_audit_log_flow() {
         .expect("changed keys list")
         .clone();
     assert_eq!(changed, vec![json!("commission_bps")], "changed keys: {log}");
-    assert!(
-        !log["items"][0]["detail"].to_string().contains("900"),
-        "setting value leaked into the audit detail: {log}"
+    // Admin settings remake: the detail now ALSO carries
+    // the old and new effective values per changed key
+    // (policy numbers, not secrets — the accountability
+    // contract supersedes this wave's names-only rule).
+    assert_eq!(
+        log["items"][0]["detail"]["changes"]["commission_bps"]["from"], 800,
+        "the audit detail records what the lever was: {log}"
+    );
+    assert_eq!(
+        log["items"][0]["detail"]["changes"]["commission_bps"]["to"], 900,
+        "the audit detail records what the lever became: {log}"
     );
     sqlx::query("DELETE FROM platform_settings WHERE key = 'commission_bps'")
         .execute(&pool)
