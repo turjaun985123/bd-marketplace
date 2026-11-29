@@ -29,7 +29,7 @@ use axum::{
     Router,
 };
 use courier::CouriersConfig;
-use media_store::LocalDiskStore;
+use api::media::LocalDiskStore;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use tower::ServiceExt;
