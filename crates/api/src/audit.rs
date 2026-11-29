@@ -475,7 +475,7 @@ fn mask_digit_runs(text: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut run: Vec<char> = Vec::new();
-    let mut flush = |run: &Vec<char>, out: &mut String| {
+    let flush = |run: &Vec<char>, out: &mut String| {
         if run.len() >= 7 {
             out.extend(run.iter().take(3));
             out.push_str("****");
