@@ -1604,6 +1604,152 @@ analysis found, and what changed:
   the audit page filters; the sixteen families stand.
   No migration was needed (0084 stays free).
 
+**Admin search analytics remake (admin-remake surface
+20):** Wave 53's search analytics-lite was re-derived
+after a 20-agent analysis. The powers census is exactly
+one read — `GET /v1/admin/search-analytics`, admin JWT
+only, API keys blanket-403 at the extractor — with no
+mutation anywhere on the surface, so **no audit family
+is added; the sixteen families stand.** What the census
+found: (1) **Capture is one handler wide.** Only
+successful `GET /v1/search` calls log — suggest/
+typeahead never logs (shoppers who find their answer in
+the dropdown are invisible), the legacy `q`-capable
+list endpoints never log, failed/rejected searches
+never log, and the insert is best-effort (a dropped row
+undercounts silently). The same log also absorbs
+non-search traffic: every browse-state change (paging,
+sorting, filter tweaks) is another call, and product
+rails, storefront sections and a seller editor preview
+call the same endpoint. The figures therefore measure
+**successful `GET /v1/search` calls — events from a
+public, unauthenticated, unthrottled endpoint, bots and
+repeats included — never shoppers**. Store scope
+survives only inside filter combinations; the Wave 56
+taxonomy `category_slug` scope is not recorded at all.
+(2) **The headline zero-result figure was false.** The
+page summed the top-10 zero-result list (truncated by
+`SEARCH_ANALYTICS_LIMIT`) and divided by a total that
+includes text-less filter browses, which can never
+enter the numerator — understated twice over, with no
+true zero total anywhere in the payload. (3) **Terms
+fragmented.** The stored text is trimmed only, and
+every list grouped by the exact string, while matching
+itself is case-insensitive: `Juta` / `JUTA` / `juta`
+(and double-spaced spellings) counted as separate
+demands in the admin lists and the public popular list
+alike. (4) **The window was open at the top.** The
+rolling predicate had no upper bound, so a future-dated
+row inflated every figure while belonging to no period
+(the surface-19 bug class, unpinned by any test). The
+rule itself — rolling trailing N×24 hours, validated
+1..=90 fail-closed, default 30 — is pinned by wave53c
+and the domain tests and is deliberately NOT unified
+with the Analytics surface's clamping Dhaka-calendar
+rule; the divergence is now stated on the page instead
+of left silent. (5) **Privacy was half-designed.** The
+log has no identifier columns by design (0049) — but
+query text is stored verbatim, so a phone or NID-like
+string a shopper types was republished verbatim to
+admins and, via the public popular list (no minimum
+count — a term searched once can be "popular"), to
+anonymous readers. (6) **One corrupt row bricked the
+read.** A single type-mismatched `filters_json` group
+ranking in the combinations top-10 failed the whole
+payload with a 500 until it aged out. (7) **Zero-result
+rows could not be acted on.** Bare misses and
+filter-caused zeros were pooled into one count, so the
+"catalogue-gap list" mixed true gaps with filter
+artefacts, with no drill-down or split. (8) **No
+retention exists.** The log is append-only forever;
+windows cap reads at 90 days but rows are never pruned
+(no platform precedent deletes event rows — the OTP
+log's documented manual prune is the nearest, and no
+job implements even that).
+- **True totals:** the payload gains `text_searches`
+  (logged calls that carried text) and
+  `zero_result_total` (ALL logged text calls that
+  returned nothing) as additive siblings — the Wave 53
+  field names and flat shape are pinned (wave53 tests,
+  the Overview card) and do not move. The page's
+  zero-result share is now `zero_result_total /
+  text_searches`, and filter-only browses are shown as
+  their own figure (`total − text`).
+- **Closed, exact window:** the bounds are computed
+  once in the service and bound into every query
+  (`window_start <= created_at <= window_end`), and the
+  payload carries them as `window_start` / `window_end`;
+  the page states the exact rolling window from those
+  fields. Future-dated rows are excluded everywhere,
+  the public popular list included.
+- **Normalized grouping at read:** all term-grouped
+  figures (admin top, admin zero-result, public
+  popular) group by `lower(regexp_replace(query_text,
+  '\s+', ' ', 'g'))` and display the group's most recent
+  stored spelling. The write path is untouched (the
+  stored text and the fingerprint are pinned by
+  wave53d); Bangla terms are unaffected (no case), and
+  transliteration pairs (`জুতা` vs `juta`) still count
+  separately — there is no cross-script folding, stated
+  here rather than implied away.
+- **Masking at read:** the new `domain::mask_search_term`
+  masks a number-shaped term (only digits — Latin or
+  Bengali — and phone separators, at least seven digits)
+  mask_phone-style on EVERY read path: the admin term
+  lists, the combinations' embedded `q`, and the public
+  popular list. The stored row is never altered. There
+  is deliberately no gated reveal: the surface's job
+  (catalogue gaps) never needs the digits. A minimum
+  count floor for the popular list was considered and
+  rejected — wave53j pins a count-1 term as a legitimate
+  popular entry on a young marketplace; masking, not
+  suppression, is the control.
+- **Bare split:** zero-result rows gain `bare_searches`
+  — the count of the group's runs whose stored
+  `filters_json` matches the exact bare predicate (the
+  serialised shape always carries all nine keys, so the
+  jsonb comparisons are exact; pre-0050 NULL rows count
+  as not bare — unknown, never guessed). Caveat stated
+  on the page: taxonomy `category_slug` scope is not in
+  the logged shape, so a taxonomy-scoped zero reads as
+  bare.
+- **Decode-skip:** an undecodable combination group is
+  skipped with a stderr note (the log path's own
+  best-effort convention) instead of failing the whole
+  read.
+- **The page was rebuilt** to the remake standard:
+  `Button` window switcher (the bilingual button text
+  now repeats the number in both halves), the exact
+  rolling window stated from the API's own bounds, a
+  bilingual definition under every figure — including
+  the coverage caveat (only submitted browse calls log;
+  suggestions do not) and the events-not-people caveat
+  in the merch surfaces' formulation — top-10 disclosure
+  under every list, `formatCount` counts, `Skeleton` /
+  `EmptyState`, and the error state fixed (it was sticky:
+  once set it outranked data forever, with no retry;
+  errors now clear on load and carry a Retry button,
+  with a busy state that keeps prior data visible).
+- **Deliberately NOT built:** a retention prune (safe
+  for every read once rows pass the 90-day window cap,
+  but deleting event rows has no platform precedent and
+  is an owner policy call — named here as the log's one
+  open operational gap); logging suggest/typeahead or
+  the legacy list endpoints (Wave 53's capture boundary
+  is a settled product decision, and wave53j pins the
+  suggest exclusion exactly); taxonomy scope in the log
+  (would change the logged shape and the fingerprint —
+  a Wave 53/56 contract question, not this surface's);
+  a current-state re-check or near-miss probe on the
+  zero list (derivable from existing data, a real
+  follow-up, but a new endpoint family — the bare split
+  covers the primary gap-vs-artefact question); an
+  expression index on the grouping key (the grouped
+  reads scan the window either way at current scale;
+  revisit with the retention decision); unifying the
+  window rule with Analytics (pinned divergence,
+  above). No migration (0084 stays free).
+
 Wave 28 (security hardening + the admin audit log):
 
 | Method | Path | What it does |
@@ -4281,9 +4427,13 @@ there is no full-text engine, no typo tolerance beyond
 the similarity threshold, and no personalised ranking:
 `relevance` is text similarity plus the Wave 26
 promoted-first rule under the default sorts only.
-Analytics counts every browse the API serves (including
-empty filter-only browses in the total; only text
-searches appear in the text lists), and the
+Analytics counts every successful `GET /v1/search`
+call (including empty filter-only browses in the total;
+only text searches appear in the text lists; suggest,
+the legacy list endpoints and failed searches never
+log — this sentence corrected by the surface-20
+remake, which found the original "every browse the API
+serves" wording false), and the
 recently-viewed snapshot is the price as it was when
 viewed — the product page it links to always shows the
 live price.

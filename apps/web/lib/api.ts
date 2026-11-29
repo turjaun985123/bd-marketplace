@@ -8893,15 +8893,11 @@ export interface TopSearch {
 export interface ZeroResultSearch {
   query_text: string;
   searches: number;
+  /** Of `searches`, how many ran with no narrowing filters recorded. */
+  bare_searches: number;
   last_searched_at: string;
 }
 
-/**
- * GET /v1/admin/search-analytics (Wave 53): the trailing
- * window's search totals, most-run query texts and
- * zero-result texts. The underlying log carries no user
- * id by design — this is catalogue-gap data, not tracking.
- */
 /** One row of the admin top filter-combinations list (Wave 53). */
 export interface TopFilterCombination {
   filters: SavedSearchFilters;
@@ -8909,9 +8905,27 @@ export interface TopFilterCombination {
   avg_results: number;
 }
 
+/**
+ * GET /v1/admin/search-analytics (Wave 53; remade as
+ * admin-remake surface 20): the trailing rolling
+ * window's search totals, most-run query texts,
+ * zero-result texts and top filter combinations — each
+ * list truncated to 10. Terms are grouped case- and
+ * spacing-insensitively and shown in their most recent
+ * spelling; number-shaped terms are masked server-side.
+ * The underlying log carries no user id by design —
+ * this is catalogue-gap data, not tracking.
+ */
 export interface SearchAnalytics {
   window_days: number;
+  /** Exact rolling-window bounds (ISO instants) the figures cover. */
+  window_start: string;
+  window_end: string;
   total_searches: number;
+  /** Logged calls that carried text — the zero-result share's denominator. */
+  text_searches: number;
+  /** All logged text calls that returned nothing (never a top-10 sum). */
+  zero_result_total: number;
   top_searches: TopSearch[];
   zero_result_searches: ZeroResultSearch[];
   top_filter_combinations: TopFilterCombination[];

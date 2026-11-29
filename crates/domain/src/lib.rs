@@ -3366,6 +3366,45 @@ pub fn validate_analytics_window_days(days: Option<i64>) -> Result<i64, String> 
     }
 }
 
+/// Mask a logged search term for display when the term is
+/// number-shaped (admin search-analytics remake, surface
+/// 20). The search log stores query text verbatim — it has
+/// no identifier COLUMNS, but a shopper can type an
+/// identifier INTO the box: a phone number, an NID, an
+/// account number. Such a term is republished by every
+/// analytics read (the admin lists and the PUBLIC popular
+/// list), so the reads mask it the way [`mask_phone`]
+/// masks a known phone: first three and last three
+/// characters kept, the middle hidden.
+///
+/// A term is number-shaped when every character is a
+/// digit (Latin or Bengali — `char::is_numeric`) or a
+/// phone separator (space, `-`, `+`, parentheses) and it
+/// carries at least seven digits. Anything with a letter
+/// in it is an ordinary search term and passes through
+/// unchanged; short digit strings (a year, a size, a
+/// model fragment) also pass — seven digits is the floor
+/// at which a bare number stops being a product attribute
+/// and starts being an identifier. The stored log row is
+/// never altered; masking happens at read time only.
+pub fn mask_search_term(term: &str) -> String {
+    let digits = term.chars().filter(|c| c.is_numeric()).count();
+    let number_shaped = digits >= 7
+        && term
+            .chars()
+            .all(|c| c.is_numeric() || matches!(c, ' ' | '-' | '+' | '(' | ')'));
+    if !number_shaped {
+        return term.to_string();
+    }
+    let chars: Vec<char> = term.chars().collect();
+    if chars.len() < 7 {
+        return "****".to_string();
+    }
+    let head: String = chars.iter().take(3).collect();
+    let tail: String = chars.iter().skip(chars.len() - 3).collect();
+    format!("{head}****{tail}")
+}
+
 // ---------------------------------------------------------------------------
 // Store follows (Wave 54)
 // ---------------------------------------------------------------------------
@@ -13918,6 +13957,25 @@ mod tests {
         assert!(validate_analytics_window_days(Some(0)).is_err());
         assert!(validate_analytics_window_days(Some(91)).is_err());
         assert!(validate_analytics_window_days(Some(-3)).is_err());
+    }
+
+    #[test]
+    fn search_term_masking_rules() {
+        // Ordinary terms pass through untouched, including
+        // short digit strings and digit-letter mixes.
+        assert_eq!(mask_search_term("juta"), "juta");
+        assert_eq!(mask_search_term("জুতা"), "জুতা");
+        assert_eq!(mask_search_term("iphone 15"), "iphone 15");
+        assert_eq!(mask_search_term("2024"), "2024");
+        assert_eq!(mask_search_term("123456"), "123456");
+        // Number-shaped terms (phone / NID-like) are masked
+        // mask_phone-style: first three + last three chars.
+        assert_eq!(mask_search_term("01712345678"), "017****678");
+        assert_eq!(mask_search_term("+8801712345678"), "+88****678");
+        assert_eq!(mask_search_term("01712 345678"), "017****678");
+        assert_eq!(mask_search_term("1234567"), "123****567");
+        // Bengali digits are digits too.
+        assert_eq!(mask_search_term("০১৭১২৩৪৫৬৭৮"), "০১৭****৬৭৮");
     }
 
     #[test]

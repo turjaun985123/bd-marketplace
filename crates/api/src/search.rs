@@ -59,10 +59,17 @@
 //!   the rating filter and the rating facet alike.
 //!
 //! Wave 53 also adds the search-analytics log (migration
-//! 0049): every search appends its text, its result count
-//! and a fingerprint of its filter set — never a user id —
-//! and `GET /v1/admin/search-analytics` reads the top and
-//! zero-result queries back for the operator.
+//! 0049): every SUCCESSFUL `GET /v1/search` call appends
+//! its text, its result count, a fingerprint of its filter
+//! set and (migration 0050) the canonical filters as JSON
+//! — never a user id — and `GET /v1/admin/search-analytics`
+//! reads the top and zero-result queries back for the
+//! operator. Suggest calls, rejected or failed searches
+//! and the legacy list endpoints never log; the write is
+//! best-effort, so a dropped insert undercounts silently.
+//! (Admin search-analytics remake, surface 20, corrects
+//! the earlier "every search" wording here and in the
+//! README's Wave 53 note.)
 
 use std::collections::HashMap;
 
@@ -853,9 +860,13 @@ pub const SEARCH_ANALYTICS_LIMIT: i64 = 10;
 /// design: the log informs the operator, it never gates a
 /// shopper's search — a failed insert is reported on
 /// stderr and the search still answers. The row carries
-/// the query text, the result count and the filter
-/// fingerprint; there is deliberately NO user id, session
-/// or address column in the table at all.
+/// the query text, the result count, the filter
+/// fingerprint and the canonical filters as JSON; there
+/// is deliberately NO user id, session or address column
+/// in the table at all. The text is stored verbatim (the
+/// operator's evidence); number-shaped terms are masked
+/// at READ time by `domain::mask_search_term`, never in
+/// the stored row.
 pub async fn log_search(pool: &PgPool, filters: &BrowseFilters, result_count: i64) {
     let fingerprint = domain::search_filters_fingerprint(filters);
     // The canonical filters as JSON (migration 0050): the
@@ -880,6 +891,15 @@ pub async fn log_search(pool: &PgPool, filters: &BrowseFilters, result_count: i6
 }
 
 /// One heavily-run query text in the analytics window.
+///
+/// Remake (surface 20): rows are grouped by the
+/// NORMALIZED term (lowercased, internal whitespace runs
+/// collapsed) — matching itself is case-insensitive, so
+/// `Juta`, `JUTA` and `juta` are one demand, not three.
+/// `query_text` shows the group's most recent stored
+/// spelling as the representative. A number-shaped term
+/// (a phone/NID-like string a shopper typed) is masked
+/// by `domain::mask_search_term` before it leaves.
 #[derive(Debug, Serialize, FromRow)]
 pub struct TopSearch {
     pub query_text: String,
@@ -892,11 +912,25 @@ pub struct TopSearch {
 
 /// One query text that returned nothing in the window:
 /// the catalogue's unmet demand, in the shoppers' own
-/// words.
+/// words. Grouped and masked exactly like [`TopSearch`].
 #[derive(Debug, Serialize, FromRow)]
 pub struct ZeroResultSearch {
     pub query_text: String,
     pub searches: i64,
+    /// Of `searches`, how many ran with NO narrowing
+    /// filters recorded (the bare predicate over the
+    /// stored `filters_json`: empty categories and store
+    /// lists, no price bounds, no rating floor, neither
+    /// flag set). A bare zero is a true catalogue or
+    /// matching gap; the remainder may be filter
+    /// artefacts (the term matches bare but not under
+    /// the shopper's filters). Rows logged before
+    /// migration 0050 carry no stored shape and count as
+    /// NOT bare — unknown, never guessed. The Wave 56
+    /// taxonomy `category_slug` scope is deliberately
+    /// not part of the logged filter shape, so a
+    /// taxonomy-scoped zero reads as bare here.
+    pub bare_searches: i64,
     pub last_searched_at: DateTime<Utc>,
 }
 
@@ -924,60 +958,142 @@ struct FilterCombinationRow {
 /// totals, its most-run query texts and its zero-result
 /// texts. Pure filter browses (no text) count toward the
 /// total but appear in neither text list.
+///
+/// Remake (surface 20) additions, all additive siblings —
+/// the Wave 53 field names and flat shape are pinned by
+/// the wave53 tests and the Overview page and do not
+/// move:
+///
+/// - `window_start` / `window_end`: the exact rolling
+///   window the figures cover (see [`search_analytics`]).
+/// - `text_searches`: logged calls that carried text —
+///   the only honest denominator for the zero-result
+///   share (the pre-remake page divided a top-10 sum by
+///   `total_searches`, filter browses included, and
+///   understated the share twice over).
+/// - `zero_result_total`: ALL logged text calls that
+///   returned nothing in the window — never the sum of
+///   the top-10 list below.
 #[derive(Debug, Serialize)]
 pub struct SearchAnalytics {
     pub window_days: i64,
+    pub window_start: DateTime<Utc>,
+    pub window_end: DateTime<Utc>,
     pub total_searches: i64,
+    pub text_searches: i64,
+    pub zero_result_total: i64,
     pub top_searches: Vec<TopSearch>,
     pub zero_result_searches: Vec<ZeroResultSearch>,
     pub top_filter_combinations: Vec<TopFilterCombination>,
 }
 
-/// Read the search analytics for the last `window_days`
-/// days (validated by the handler through the domain's
-/// window rule: the default when absent, 1..=90).
+/// The SQL fragment grouping key for one logged term:
+/// lowercased, internal whitespace runs collapsed to one
+/// space (the stored text is already trimmed at write).
+/// Matching is case-insensitive, so this is the demand
+/// unit every term-grouped figure counts (remake,
+/// surface 20). The stored rows are never rewritten —
+/// normalization happens at read, in this one expression,
+/// shared by the admin lists and the public popular list.
+const TERM_GROUP_KEY: &str = "lower(regexp_replace(query_text, '\\s+', ' ', 'g'))";
+
+/// Read the search analytics for the trailing
+/// `window_days` days (validated by the handler through
+/// the domain's window rule: the default when absent,
+/// 1..=90, fail-closed — this surface deliberately does
+/// NOT adopt the Analytics surface's clamping Dhaka-
+/// calendar rule; the divergence is documented in the
+/// README remake note).
+///
+/// The window is ROLLING — the trailing `window_days`
+/// × 24 hours — and CLOSED at both ends: the bounds are
+/// computed once here and bound into every query, so a
+/// future-dated row can never inflate a figure (the
+/// pre-remake predicate had no upper bound), and the
+/// payload's `window_start` / `window_end` are the exact
+/// bounds the queries used.
 pub async fn search_analytics(
     pool: &PgPool,
     window_days: i64,
 ) -> Result<SearchAnalytics, ApiError> {
-    let total_searches: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM search_queries \
-         WHERE created_at >= now() - make_interval(days => $1::int)",
+    let window_end = Utc::now();
+    let window_start = window_end - chrono::Duration::days(window_days);
+
+    let (total_searches, text_searches, zero_result_total): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint AS total, \
+                COUNT(*) FILTER (WHERE query_text IS NOT NULL)::bigint AS text_searches, \
+                COUNT(*) FILTER (WHERE query_text IS NOT NULL AND result_count = 0)::bigint \
+                    AS zero_result_total \
+         FROM search_queries \
+         WHERE created_at >= $1 AND created_at <= $2",
     )
-    .bind(window_days)
+    .bind(window_start)
+    .bind(window_end)
     .fetch_one(pool)
     .await
     .map_err(|e| ApiError::internal("count logged searches", e))?;
 
-    let top_searches: Vec<TopSearch> = sqlx::query_as(
-        "SELECT query_text, COUNT(*)::bigint AS searches, \
-                CAST(ROUND(AVG(result_count)::numeric, 1) AS float8) AS avg_results \
-         FROM search_queries \
-         WHERE query_text IS NOT NULL \
-           AND created_at >= now() - make_interval(days => $1::int) \
-         GROUP BY query_text \
-         ORDER BY searches DESC, query_text ASC LIMIT $2",
-    )
-    .bind(window_days)
+    // Grouped by the normalized term; the representative
+    // spelling is the group's most recent stored text.
+    let mut top_searches: Vec<TopSearch> = sqlx::query_as(&format!(
+        "SELECT query_text, searches, avg_results FROM ( \
+            SELECT (array_agg(query_text ORDER BY created_at DESC))[1] AS query_text, \
+                   {TERM_GROUP_KEY} AS term_key, \
+                   COUNT(*)::bigint AS searches, \
+                   CAST(ROUND(AVG(result_count)::numeric, 1) AS float8) AS avg_results \
+            FROM search_queries \
+            WHERE query_text IS NOT NULL \
+              AND created_at >= $1 AND created_at <= $2 \
+            GROUP BY {TERM_GROUP_KEY} \
+         ) grouped \
+         ORDER BY searches DESC, term_key ASC LIMIT $3"
+    ))
+    .bind(window_start)
+    .bind(window_end)
     .bind(SEARCH_ANALYTICS_LIMIT)
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("top searches", e))?;
+    for row in &mut top_searches {
+        row.query_text = domain::mask_search_term(&row.query_text);
+    }
 
-    let zero_result_searches: Vec<ZeroResultSearch> = sqlx::query_as(
-        "SELECT query_text, COUNT(*)::bigint AS searches, \
-                MAX(created_at) AS last_searched_at \
-         FROM search_queries \
-         WHERE query_text IS NOT NULL AND result_count = 0 \
-           AND created_at >= now() - make_interval(days => $1::int) \
-         GROUP BY query_text \
-         ORDER BY searches DESC, query_text ASC LIMIT $2",
-    )
-    .bind(window_days)
+    // `bare_searches` applies the exact bare predicate
+    // over the stored filters shape (see the field doc):
+    // every narrowing field at its empty value. The
+    // serialised shape always carries all nine keys
+    // (SavedSearchFilters has no skip-serializing), so
+    // the jsonb comparisons are exact.
+    let mut zero_result_searches: Vec<ZeroResultSearch> = sqlx::query_as(&format!(
+        "SELECT query_text, searches, bare_searches, last_searched_at FROM ( \
+            SELECT (array_agg(query_text ORDER BY created_at DESC))[1] AS query_text, \
+                   {TERM_GROUP_KEY} AS term_key, \
+                   COUNT(*)::bigint AS searches, \
+                   COUNT(*) FILTER (WHERE filters_json IS NOT NULL \
+                       AND filters_json -> 'categories' = '[]'::jsonb \
+                       AND filters_json -> 'store_slugs' = '[]'::jsonb \
+                       AND filters_json -> 'min_price_poisha' = 'null'::jsonb \
+                       AND filters_json -> 'max_price_poisha' = 'null'::jsonb \
+                       AND filters_json -> 'min_rating' = 'null'::jsonb \
+                       AND filters_json -> 'in_stock' = 'false'::jsonb \
+                       AND filters_json -> 'on_sale' = 'false'::jsonb)::bigint AS bare_searches, \
+                   MAX(created_at) AS last_searched_at \
+            FROM search_queries \
+            WHERE query_text IS NOT NULL AND result_count = 0 \
+              AND created_at >= $1 AND created_at <= $2 \
+            GROUP BY {TERM_GROUP_KEY} \
+         ) grouped \
+         ORDER BY searches DESC, term_key ASC LIMIT $3"
+    ))
+    .bind(window_start)
+    .bind(window_end)
     .bind(SEARCH_ANALYTICS_LIMIT)
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("zero-result searches", e))?;
+    for row in &mut zero_result_searches {
+        row.query_text = domain::mask_search_term(&row.query_text);
+    }
 
     // Combinations cover rows logged since migration
     // 0050 (older rows carry no stored shape and are
@@ -987,21 +1103,37 @@ pub async fn search_analytics(
                 CAST(ROUND(AVG(result_count)::numeric, 1) AS float8) AS avg_results \
          FROM search_queries \
          WHERE filters_json IS NOT NULL \
-           AND created_at >= now() - make_interval(days => $1::int) \
+           AND created_at >= $1 AND created_at <= $2 \
          GROUP BY filters_hash, filters_json \
-         ORDER BY searches DESC, filters_hash ASC LIMIT $2",
+         ORDER BY searches DESC, filters_hash ASC LIMIT $3",
     )
-    .bind(window_days)
+    .bind(window_start)
+    .bind(window_end)
     .bind(SEARCH_ANALYTICS_LIMIT)
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("top filter combinations", e))?;
     let mut top_filter_combinations = Vec::with_capacity(combination_rows.len());
     for row in combination_rows {
-        let filters: crate::saved_searches::SavedSearchFilters =
-            serde_json::from_value(row.filters_json).map_err(|e| {
-                ApiError::internal_any("decode logged filters", e)
-            })?;
+        // Remake (surface 20): one type-mismatched stored
+        // shape must not brick the whole read with a 500
+        // until it ages out of the window — skip the row
+        // (and say so on stderr, the log path's own
+        // best-effort convention) instead of failing.
+        let mut filters: crate::saved_searches::SavedSearchFilters =
+            match serde_json::from_value(row.filters_json) {
+                Ok(filters) => filters,
+                Err(err) => {
+                    eprintln!("search analytics: skipping undecodable logged filters: {err}");
+                    continue;
+                }
+            };
+        // The combination's own text gets the same
+        // number-shaped masking as the term lists.
+        if filters.q.is_some() {
+            let masked = domain::mask_search_term(filters.q.as_deref().unwrap_or_default());
+            filters.q = Some(masked);
+        }
         top_filter_combinations.push(TopFilterCombination {
             filters,
             searches: row.searches,
@@ -1011,7 +1143,11 @@ pub async fn search_analytics(
 
     Ok(SearchAnalytics {
         window_days,
+        window_start,
+        window_end,
         total_searches,
+        text_searches,
+        zero_result_total,
         top_searches,
         zero_result_searches,
         top_filter_combinations,
@@ -1043,20 +1179,41 @@ pub const POPULAR_SEARCHES_LIMIT: i64 = 8;
 /// admin analytics shows (texts + counts, no identifiers
 /// exist in the log to leak), and it is what every large
 /// marketplace shows an empty search box.
+///
+/// Remake (surface 20): grouped by the same normalized
+/// term as the admin lists (one demand unit), over the
+/// same closed rolling window, and number-shaped terms
+/// are masked before they leave — the log's lack of
+/// identifier columns never meant a typed phone number
+/// should be republished verbatim to anonymous readers.
+/// There is deliberately still NO minimum-count floor:
+/// on a young marketplace a term searched once is a
+/// legitimate popular entry, and masking — not
+/// suppression — is the privacy control.
 pub async fn popular_searches(pool: &PgPool) -> Result<PopularSearches, ApiError> {
-    let searches: Vec<PopularSearch> = sqlx::query_as(
-        "SELECT query_text, COUNT(*)::bigint AS searches \
-         FROM search_queries \
-         WHERE query_text IS NOT NULL \
-           AND created_at >= now() - make_interval(days => $1::int) \
-         GROUP BY query_text \
-         ORDER BY searches DESC, query_text ASC LIMIT $2",
-    )
-    .bind(domain::DEFAULT_ANALYTICS_WINDOW_DAYS)
+    let window_end = Utc::now();
+    let window_start = window_end - chrono::Duration::days(domain::DEFAULT_ANALYTICS_WINDOW_DAYS);
+    let mut searches: Vec<PopularSearch> = sqlx::query_as(&format!(
+        "SELECT query_text, searches FROM ( \
+            SELECT (array_agg(query_text ORDER BY created_at DESC))[1] AS query_text, \
+                   {TERM_GROUP_KEY} AS term_key, \
+                   COUNT(*)::bigint AS searches \
+            FROM search_queries \
+            WHERE query_text IS NOT NULL \
+              AND created_at >= $1 AND created_at <= $2 \
+            GROUP BY {TERM_GROUP_KEY} \
+         ) grouped \
+         ORDER BY searches DESC, term_key ASC LIMIT $3"
+    ))
+    .bind(window_start)
+    .bind(window_end)
     .bind(POPULAR_SEARCHES_LIMIT)
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("popular searches", e))?;
+    for row in &mut searches {
+        row.query_text = domain::mask_search_term(&row.query_text);
+    }
     Ok(PopularSearches {
         window_days: domain::DEFAULT_ANALYTICS_WINDOW_DAYS,
         searches,
