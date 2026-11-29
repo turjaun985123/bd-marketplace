@@ -88,6 +88,18 @@
 //!   adjusted notice carries the note and the signed
 //!   delta, an enabled notice carries neither. Only the
 //!   card's last4 ever rides along — never the code.
+//! - `flash_sale_update` (admin flash sales remake) —
+//!   `merch::set_flash_sale_items`, `merch::update_flash_sale`
+//!   (a deactivation) and `merch::delete_flash_sale`, to
+//!   the owner of each affected product's store, inside
+//!   the mutation's own transaction, via
+//!   [`enqueue_flash_sale_update_notice`]. A flash price
+//!   replaces the seller's base price everywhere, so an
+//!   admin editing a sale edits the seller's live price —
+//!   before this remake NO flash-sale admin action
+//!   notified any seller (the only flash notice was the
+//!   follower-facing `store_flash_sale`). The note is
+//!   system-composed: what changed, with the prices.
 //! - `return_update` — `returns::decide_return_request`
 //!   (approved / rejected) and `returns::mark_return_received`
 //!   (received), to the buyer.
@@ -819,5 +831,63 @@ pub async fn enqueue_gift_card_status_notice(
     notify::enqueue(&mut *conn, owner_user_id, &phone, kind, &payload)
         .await
         .map_err(|e| ApiError::internal("enqueue gift-card notification", e))?;
+    Ok(())
+}
+
+/// Queue one flash-sale-update notice for a store's owner
+/// (admin flash sales remake): the recipient is the seller
+/// at their ACCOUNT phone, exactly like the coupon and
+/// gift-card funnels — an admin changing the flash-sale
+/// terms of a store's product rewrites the price that
+/// product sells at, an account-level event for that
+/// store. Called from the flash-sale mutations in `merch`
+/// inside the mutation's own transaction, so the notice
+/// commits or rolls back with the change it announces.
+///
+/// Every fact is a caller-supplied PARAMETER, never
+/// re-read from the database: the caller has just locked
+/// the sale and computed the change inside the same
+/// transaction. `note` is the system-composed description
+/// of the change (added / price or cap changed / removed
+/// / sale switched off or deleted, with the prices) — the
+/// template quotes it back to the owner, truncated for
+/// SMS. One call per affected product: an owner whose
+/// three products were repriced hears about each one,
+/// the per-product honesty of the follower funnel.
+#[allow(clippy::too_many_arguments)]
+pub async fn enqueue_flash_sale_update_notice(
+    conn: &mut PgConnection,
+    store_id: Uuid,
+    store_name: &str,
+    product_id: Uuid,
+    product_title: &str,
+    sale_title: &str,
+    note: &str,
+) -> Result<(), ApiError> {
+    let (owner_user_id, phone): (Uuid, String) = sqlx::query_as(
+        "SELECT s.owner_user_id, u.phone FROM stores s \
+         JOIN users u ON u.id = s.owner_user_id WHERE s.id = $1",
+    )
+    .bind(store_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| ApiError::internal("load flash-sale notice recipient", e))?;
+    let payload = json!({
+        "store_id": store_id.to_string(),
+        "store_name": store_name,
+        "product_id": product_id.to_string(),
+        "product_title": product_title,
+        "sale_title": sale_title,
+        "note": note,
+    });
+    notify::enqueue(
+        &mut *conn,
+        owner_user_id,
+        &phone,
+        domain::NOTIFICATION_FLASH_SALE_UPDATE,
+        &payload,
+    )
+    .await
+    .map_err(|e| ApiError::internal("enqueue flash-sale notification", e))?;
     Ok(())
 }

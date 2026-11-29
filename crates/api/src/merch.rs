@@ -2584,13 +2584,167 @@ const FLASH_SALE_COLUMNS: &str = "fs.id, fs.title, fs.starts_at, fs.ends_at, fs.
         AS item_count, \
     fs.created_at, fs.updated_at";
 
-/// One page of flash sales plus the total count.
+/// The flash-sale lifecycle as SQL (admin flash sales
+/// remake): the one CASE every admin flash read shares —
+/// the status filter and the summary buckets both speak
+/// it, and it mirrors `domain::flash_lifecycle` term for
+/// term (inactive dominates; expiry is `ends_at <= now()`
+/// — a sale is gone AT its end second, the half-open rule;
+/// the coupon status CASE, which stays live at its end
+/// instant, must NOT be copied here). `fs` is the
+/// `flash_sales` alias.
+const FLASH_SALE_STATUS_SQL: &str = "CASE WHEN NOT fs.is_active THEN 'inactive' \
+    WHEN fs.ends_at <= now() THEN 'expired' \
+    WHEN fs.starts_at > now() THEN 'scheduled' \
+    ELSE 'live' END";
+
+/// One flash sale as the ADMIN surface serves it: the
+/// shared [`FlashSale`] facts plus the derived lifecycle
+/// (`domain::flash_lifecycle` over the server clock — the
+/// admin list no longer re-derives it in the browser, and
+/// an inactive sale now carries its state too: the
+/// pre-remake page showed a lifecycle badge only for
+/// active sales, computed on the browser's clock).
 #[derive(Debug, Serialize)]
-pub struct FlashSaleList {
-    pub items: Vec<FlashSale>,
+pub struct AdminFlashSale {
+    #[serde(flatten)]
+    pub sale: FlashSale,
+    /// `live` | `scheduled` | `expired` | `inactive`.
+    pub status: String,
+}
+
+/// Build the admin view of one flash sale row at `now`.
+fn admin_flash_sale(sale: FlashSale, now: DateTime<Utc>) -> AdminFlashSale {
+    let status = domain::flash_lifecycle(
+        sale.is_active,
+        sale.starts_at.timestamp(),
+        sale.ends_at.timestamp(),
+        now.timestamp(),
+    )
+    .to_string();
+    AdminFlashSale { sale, status }
+}
+
+/// The admin flash-sale queue's whole-queue summary
+/// (admin flash sales remake): computed over EVERY sale,
+/// never the filtered page, in aggregate statements on
+/// the DB clock. The four lifecycle buckets partition the
+/// queue (`total = live + scheduled + expired +
+/// inactive`); `empty` (no items at all — a window, not
+/// an event) overlaps the buckets on purpose, a triage
+/// signal. `units_sold_total` is the platform lifetime
+/// of the ONE cap aggregate ([`FLASH_UNITS_SOLD_SQL`]
+/// without its per-sale filter): units sold at a sale
+/// price, across every sale that still exists — deleting
+/// a sale removes its units from this total (the
+/// aggregate joins the sale's rows), which is exactly
+/// why the delete audit snapshots each item's count.
+/// `ending_within_24h` / `ending_within_7d` are
+/// live-subsets, never buckets.
+#[derive(Debug, Serialize)]
+pub struct AdminFlashSaleSummary {
+    pub total: i64,
+    pub live: i64,
+    pub scheduled: i64,
+    pub expired: i64,
+    pub inactive: i64,
+    pub empty: i64,
+    pub items_total: i64,
+    pub units_sold_total: i64,
+    pub ending_within_24h: i64,
+    pub ending_within_7d: i64,
+}
+
+/// The summary row as stored (one aggregate SELECT).
+#[derive(Debug, FromRow)]
+struct FlashSaleSummaryRow {
+    total: i64,
+    live: i64,
+    scheduled: i64,
+    expired: i64,
+    inactive: i64,
+    empty: i64,
+    items_total: i64,
+    ending_within_24h: i64,
+    ending_within_7d: i64,
+}
+
+/// Compute the whole-queue flash-sale summary.
+pub async fn flash_sale_summary(pool: &PgPool) -> Result<AdminFlashSaleSummary, ApiError> {
+    let row: FlashSaleSummaryRow = sqlx::query_as(&format!(
+        "SELECT COUNT(*)::bigint AS total, \
+         COUNT(*) FILTER (WHERE ({FLASH_SALE_STATUS_SQL}) = 'live')::bigint AS live, \
+         COUNT(*) FILTER (WHERE ({FLASH_SALE_STATUS_SQL}) = 'scheduled')::bigint \
+             AS scheduled, \
+         COUNT(*) FILTER (WHERE ({FLASH_SALE_STATUS_SQL}) = 'expired')::bigint AS expired, \
+         COUNT(*) FILTER (WHERE ({FLASH_SALE_STATUS_SQL}) = 'inactive')::bigint \
+             AS inactive, \
+         COUNT(*) FILTER (WHERE NOT EXISTS \
+             (SELECT 1 FROM flash_sale_items fsi \
+               WHERE fsi.flash_sale_id = fs.id))::bigint AS empty, \
+         (SELECT COUNT(*)::bigint FROM flash_sale_items)::bigint AS items_total, \
+         COUNT(*) FILTER (WHERE ({FLASH_SALE_STATUS_SQL}) = 'live' \
+             AND fs.ends_at <= now() + interval '24 hours')::bigint \
+             AS ending_within_24h, \
+         COUNT(*) FILTER (WHERE ({FLASH_SALE_STATUS_SQL}) = 'live' \
+             AND fs.ends_at <= now() + interval '7 days')::bigint AS ending_within_7d \
+         FROM flash_sales fs"
+    ))
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("flash sale summary", e))?;
+    // The cap aggregate over every sale at once: the same
+    // joins and the same price-equality as
+    // FLASH_UNITS_SOLD_SQL, minus the per-sale binds.
+    let units_sold_total: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(oi.quantity), 0)::bigint \
+         FROM order_items oi \
+         JOIN sub_orders so ON so.id = oi.sub_order_id \
+         JOIN orders o ON o.id = so.order_id \
+         JOIN flash_sale_items fsi \
+           ON fsi.product_id = oi.product_id \
+         JOIN flash_sales fs ON fs.id = fsi.flash_sale_id \
+         WHERE so.status <> 'cancelled' \
+           AND o.created_at >= fs.starts_at AND o.created_at < fs.ends_at \
+           AND oi.unit_price_poisha = fsi.sale_price_poisha + COALESCE( \
+               (SELECT pv.price_delta_poisha FROM product_variants pv \
+                 WHERE pv.id = oi.variant_id), 0)",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("flash sale units sold total", e))?;
+    Ok(AdminFlashSaleSummary {
+        total: row.total,
+        live: row.live,
+        scheduled: row.scheduled,
+        expired: row.expired,
+        inactive: row.inactive,
+        empty: row.empty,
+        items_total: row.items_total,
+        units_sold_total,
+        ending_within_24h: row.ending_within_24h,
+        ending_within_7d: row.ending_within_7d,
+    })
+}
+
+/// One page of the admin flash-sale queue plus the total
+/// count of the FILTERED set and the whole-queue summary.
+#[derive(Debug, Serialize)]
+pub struct AdminFlashSaleList {
+    pub items: Vec<AdminFlashSale>,
     pub total: i64,
     pub page: i64,
     pub limit: i64,
+    pub summary: AdminFlashSaleSummary,
+}
+
+/// The validated admin flash-sale-list filters.
+pub struct FlashSaleListFilters {
+    /// One lifecycle value, already validated.
+    pub status: Option<String>,
+    /// LIKE-escaped search text (title).
+    pub q: Option<String>,
+    pub sort: domain::FlashSort,
 }
 
 /// One flash sale item as the admin editor shows it: the
@@ -2610,40 +2764,113 @@ pub struct FlashSaleItemView {
     pub cap_remaining: Option<i64>,
 }
 
-/// A flash sale plus its item views.
+/// One flash sale item as the ADMIN detail serves it
+/// (admin flash sales remake): the editor's item view
+/// plus the facts the write path deliberately does NOT
+/// filter on — the owning store, the product's own
+/// status, the store's status, the admin takedown flag —
+/// and the derived `publicly_visible`: whether a buyer
+/// can actually reach this product right now (the read
+/// triple: product active + store active + not taken
+/// down). Item admission is existence-only (the
+/// collections rule), and price resolution is
+/// visibility-blind by design — the cart and checkout
+/// gates are what stop a hidden product's sale — so a
+/// live sale CAN carry an item nobody can buy, and the
+/// admin surface must say so on the item, not discover
+/// it from a seller's complaint.
 #[derive(Debug, Serialize)]
-pub struct FlashSaleDetail {
+pub struct AdminFlashSaleItemView {
     #[serde(flatten)]
-    pub sale: FlashSale,
-    pub items: Vec<FlashSaleItemView>,
+    pub item: FlashSaleItemView,
+    pub store_id: Uuid,
+    pub store_slug: String,
+    pub store_name: String,
+    /// The product's own lifecycle: `draft` | `active` |
+    /// `archived`.
+    pub product_status: String,
+    /// The owning store's status: `active` | `suspended`.
+    pub store_status: String,
+    /// When an admin took the product down, if ever.
+    pub admin_hidden_at: Option<DateTime<Utc>>,
+    pub publicly_visible: bool,
 }
 
-/// Every flash sale on the platform, newest window first.
+/// A flash sale's admin detail: the admin list row, every
+/// item with its product facts, visibility flags and cap
+/// accounting, the sale's total units sold at sale prices,
+/// and its audit history.
+#[derive(Debug, Serialize)]
+pub struct AdminFlashSaleDetail {
+    #[serde(flatten)]
+    pub sale: AdminFlashSale,
+    pub items: Vec<AdminFlashSaleItemView>,
+    /// Sum of the items' `sold_at_sale` — the sale's own
+    /// total under the one cap aggregate.
+    pub units_sold_total: i64,
+    pub audit_entries: Vec<AdminAuditEntry>,
+}
+
+/// The admin flash-sale queue (admin flash sales remake):
+/// every sale on the platform (windows and the active flag
+/// are shown, not applied — the lifecycle rides each row
+/// as `status`), filtered by lifecycle and search text, in
+/// a validated sort. Every sort ends in the `id`
+/// tiebreaker the pre-remake order lacked: `created_at` is
+/// transaction-time, so sales created in one request batch
+/// tie, and a non-total order can repeat or skip a row
+/// across pages (the banner queue's defect, fixed there
+/// and here). The default keeps the pre-remake order —
+/// newest window first.
 pub async fn list_flash_sales(
     pool: &PgPool,
     page: Option<i64>,
     limit: Option<i64>,
-) -> Result<FlashSaleList, ApiError> {
+    filters: FlashSaleListFilters,
+) -> Result<AdminFlashSaleList, ApiError> {
     let (page, limit) = clamp_pagination(page, limit);
     let offset = (page - 1) * limit;
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM flash_sales")
-        .fetch_one(pool)
-        .await
-        .map_err(|e| ApiError::internal("count flash sales", e))?;
-    let items: Vec<FlashSale> = sqlx::query_as(&format!(
-        "SELECT {FLASH_SALE_COLUMNS} FROM flash_sales fs \
-         ORDER BY fs.starts_at DESC, fs.created_at DESC LIMIT $1 OFFSET $2"
+    let order_by = match filters.sort {
+        domain::FlashSort::WindowStart => "fs.starts_at DESC, fs.created_at DESC, fs.id DESC",
+        domain::FlashSort::Newest => "fs.created_at DESC, fs.id DESC",
+        domain::FlashSort::Oldest => "fs.created_at ASC, fs.id ASC",
+        domain::FlashSort::EndingSoon => "fs.ends_at ASC, fs.id ASC",
+    };
+    let like = filters.q.as_deref().map(domain::search_like_pattern);
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM flash_sales fs \
+         WHERE ($1::text IS NULL OR ({FLASH_SALE_STATUS_SQL}) = $1) \
+           AND ($2::text IS NULL OR fs.title ILIKE $2)"
     ))
+    .bind(filters.status.as_deref())
+    .bind(like.as_deref())
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("count flash sales", e))?;
+    let rows: Vec<FlashSale> = sqlx::query_as(&format!(
+        "SELECT {FLASH_SALE_COLUMNS} FROM flash_sales fs \
+         WHERE ($1::text IS NULL OR ({FLASH_SALE_STATUS_SQL}) = $1) \
+           AND ($2::text IS NULL OR fs.title ILIKE $2) \
+         ORDER BY {order_by} LIMIT $3 OFFSET $4"
+    ))
+    .bind(filters.status.as_deref())
+    .bind(like.as_deref())
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("list flash sales", e))?;
-    Ok(FlashSaleList {
+    let now = Utc::now();
+    let items = rows
+        .into_iter()
+        .map(|row| admin_flash_sale(row, now))
+        .collect();
+    Ok(AdminFlashSaleList {
         items,
         total,
         page,
         limit,
+        summary: flash_sale_summary(pool).await?,
     })
 }
 
@@ -2659,13 +2886,42 @@ pub async fn get_flash_sale(pool: &PgPool, id: Uuid) -> Result<FlashSale, ApiErr
     .ok_or_else(|| ApiError::not_found("flash sale not found"))
 }
 
-/// A flash sale's full detail: the sale plus every item with
-/// its product facts and cap accounting.
-pub async fn flash_sale_detail(pool: &PgPool, id: Uuid) -> Result<FlashSaleDetail, ApiError> {
+/// One item row of the admin detail, as stored (the
+/// editor's facts plus the visibility facts).
+#[derive(Debug, FromRow)]
+struct AdminFlashItemRow {
+    product_id: Uuid,
+    product_title: String,
+    base_price_poisha: i64,
+    sale_price_poisha: i64,
+    stock_cap: Option<i32>,
+    store_id: Uuid,
+    store_slug: String,
+    store_name: String,
+    product_status: String,
+    store_status: String,
+    admin_hidden_at: Option<DateTime<Utc>>,
+}
+
+/// A flash sale's admin detail (admin flash sales remake):
+/// the sale plus every item with its product facts, its
+/// visibility flags and the cap accounting from the ONE
+/// aggregate the price resolution itself uses — the sold
+/// numbers here are the resolution's numbers, never a
+/// second definition.
+pub async fn admin_flash_sale_detail(
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<AdminFlashSaleDetail, ApiError> {
     let sale = get_flash_sale(pool, id).await?;
-    let rows: Vec<(Uuid, String, i64, i64, Option<i32>)> = sqlx::query_as(
-        "SELECT fsi.product_id, p.title, p.price_poisha, fsi.sale_price_poisha, fsi.stock_cap \
-         FROM flash_sale_items fsi JOIN products p ON p.id = fsi.product_id \
+    let rows: Vec<AdminFlashItemRow> = sqlx::query_as(
+        "SELECT fsi.product_id, p.title AS product_title, \
+         p.price_poisha AS base_price_poisha, fsi.sale_price_poisha, fsi.stock_cap, \
+         p.store_id, s.slug AS store_slug, s.name AS store_name, \
+         p.status AS product_status, s.status AS store_status, p.admin_hidden_at \
+         FROM flash_sale_items fsi \
+         JOIN products p ON p.id = fsi.product_id \
+         JOIN stores s ON s.id = p.store_id \
          WHERE fsi.flash_sale_id = $1 \
          ORDER BY (p.price_poisha - fsi.sale_price_poisha) DESC, p.title ASC",
     )
@@ -2673,24 +2929,126 @@ pub async fn flash_sale_detail(pool: &PgPool, id: Uuid) -> Result<FlashSaleDetai
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("load flash sale item views", e))?;
-    let product_ids: Vec<Uuid> = rows.iter().map(|row| row.0).collect();
+    let product_ids: Vec<Uuid> = rows.iter().map(|row| row.product_id).collect();
     let sold = flash_units_sold(pool, id, &product_ids).await?;
+    let mut units_sold_total: i64 = 0;
     let items = rows
         .into_iter()
-        .map(|(product_id, product_title, base_price, sale_price, stock_cap)| {
-            let sold_at_sale = sold.get(&product_id).copied().unwrap_or(0);
-            FlashSaleItemView {
-                product_id,
-                product_title,
-                base_price_poisha: base_price,
-                sale_price_poisha: sale_price,
-                stock_cap,
-                sold_at_sale,
-                cap_remaining: stock_cap.map(|cap| (i64::from(cap) - sold_at_sale).max(0)),
+        .map(|row| {
+            let sold_at_sale = sold.get(&row.product_id).copied().unwrap_or(0);
+            units_sold_total += sold_at_sale;
+            AdminFlashSaleItemView {
+                publicly_visible: row.product_status == "active"
+                    && row.store_status == "active"
+                    && row.admin_hidden_at.is_none(),
+                item: FlashSaleItemView {
+                    product_id: row.product_id,
+                    product_title: row.product_title,
+                    base_price_poisha: row.base_price_poisha,
+                    sale_price_poisha: row.sale_price_poisha,
+                    stock_cap: row.stock_cap,
+                    sold_at_sale,
+                    cap_remaining: row
+                        .stock_cap
+                        .map(|cap| (i64::from(cap) - sold_at_sale).max(0)),
+                },
+                store_id: row.store_id,
+                store_slug: row.store_slug,
+                store_name: row.store_name,
+                product_status: row.product_status,
+                store_status: row.store_status,
+                admin_hidden_at: row.admin_hidden_at,
             }
         })
         .collect();
-    Ok(FlashSaleDetail { sale, items })
+    Ok(AdminFlashSaleDetail {
+        sale: admin_flash_sale(sale, Utc::now()),
+        items,
+        units_sold_total,
+        audit_entries: list_audit_for_target(pool, "flash_sale", &id.to_string(), 20).await?,
+    })
+}
+
+/// Load one flash sale row inside a transaction, locked
+/// `FOR UPDATE` (404 when absent): the read every flash
+/// mutation merges and compares against, so a concurrent
+/// write can no longer be silently overwritten by a merge
+/// over a stale snapshot, and a write racing a delete can
+/// no longer write into a sale that is already gone (the
+/// pre-remake update merged over an unlocked pool read,
+/// and set-items loaded the sale the same way — the
+/// collections race class, present here in full).
+async fn load_flash_sale_for_update(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> Result<FlashSale, ApiError> {
+    sqlx::query_as(&format!(
+        "SELECT {FLASH_SALE_COLUMNS} FROM flash_sales fs WHERE fs.id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| ApiError::internal("load flash sale for update", e))?
+    .ok_or_else(|| ApiError::not_found("ফ্ল্যাশ সেল পাওয়া যায়নি — flash sale not found"))
+}
+
+/// Serialise every flash-sale write that asserts the
+/// one-live-sale invariant (admin flash sales remake):
+/// the overlap gate is a COUNT under READ COMMITTED, so
+/// two concurrent creates could both count zero and both
+/// commit — two live sales. There is no pre-existing row
+/// to lock on a create (the first sale ever has nothing
+/// to lock), so the anchor is a transaction-scoped
+/// advisory lock on a constant key — the OTP throttle's
+/// pattern (Wave 41), with a constant instead of a phone:
+/// the invariant is table-wide, so every writer contends
+/// on the same key. Taken as the first statement of the
+/// create and update transactions; it releases at
+/// commit/rollback and never leaks across requests.
+async fn lock_flash_sale_writes(tx: &mut Transaction<'_, sqlx::Postgres>) -> Result<(), ApiError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind("flash_sales")
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| ApiError::internal("lock flash sale writes", e))?;
+    Ok(())
+}
+
+/// Units sold at ONE GIVEN price for one product inside
+/// one window (admin flash sales remake): the cap
+/// aggregate ([`FLASH_UNITS_SOLD_SQL`]) with the price as
+/// a parameter instead of read from the item row. The
+/// cap guardrail in `set_flash_sale_items` counts at the
+/// NEW price — the count the resolution will see the
+/// moment the replace commits — so a cap can be refused
+/// against the very number that will govern it. For an
+/// unchanged price this equals the item's `sold_at_sale`
+/// exactly (the same joins, the same equality).
+async fn flash_units_sold_at_price_on(
+    conn: &mut PgConnection,
+    product_id: Uuid,
+    starts_at: DateTime<Utc>,
+    ends_at: DateTime<Utc>,
+    sale_price_poisha: i64,
+) -> Result<i64, ApiError> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(SUM(oi.quantity), 0)::bigint \
+         FROM order_items oi \
+         JOIN sub_orders so ON so.id = oi.sub_order_id \
+         JOIN orders o ON o.id = so.order_id \
+         WHERE oi.product_id = $1 AND so.status <> 'cancelled' \
+           AND o.created_at >= $2 AND o.created_at < $3 \
+           AND oi.unit_price_poisha = $4 + COALESCE( \
+               (SELECT pv.price_delta_poisha FROM product_variants pv \
+                 WHERE pv.id = oi.variant_id), 0)",
+    )
+    .bind(product_id)
+    .bind(starts_at)
+    .bind(ends_at)
+    .bind(sale_price_poisha)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| ApiError::internal("count units sold at a given price", e))
 }
 
 /// The "at most one live flash sale" gate, run inside the
@@ -2725,52 +3083,129 @@ async fn refuse_overlapping_flash_sale(
     Ok(())
 }
 
-/// Create a flash sale. The window is domain-validated, and
-/// an ACTIVE sale whose window overlaps another active sale
-/// is refused inside the same transaction that inserts it,
-/// so the one-live-sale rule holds for the write itself.
+/// Create a flash sale (admin flash sales remake). The
+/// window is domain-validated, and an ACTIVE sale whose
+/// window overlaps another active sale is refused inside
+/// the same transaction that inserts it. The remake adds
+/// the two things the write lacked: the advisory lock
+/// that makes the overlap gate hold under concurrency
+/// ([`lock_flash_sale_writes`] — before it, two
+/// simultaneous creates could both pass the COUNT), and
+/// the `flash_sale.create` audit row in the same
+/// transaction — before it, no flash-sale mutation was
+/// audited at all.
 pub async fn create_flash_sale(
     pool: &PgPool,
+    admin_id: Uuid,
     input: CreateFlashSaleInput,
 ) -> Result<FlashSale, ApiError> {
-    let title = domain::validate_merch_title(&input.title).map_err(ApiError::bad_request)?;
-    domain::validate_flash_window(input.starts_at.timestamp(), input.ends_at.timestamp())
+    // The title stays an Option in the input so a missing
+    // one reaches this validation as a JSON 400 instead of
+    // dying in the body extractor as a plain-text rejection
+    // (the remade surfaces' pattern).
+    let title = domain::validate_merch_title(input.title.as_deref().unwrap_or(""))
+        .map_err(ApiError::bad_request)?;
+    let starts_at = input.starts_at.ok_or_else(|| {
+        ApiError::bad_request("the flash sale needs a start time — শুরুর সময় আবশ্যক")
+    })?;
+    let ends_at = input.ends_at.ok_or_else(|| {
+        ApiError::bad_request("the flash sale needs an end time — শেষের সময় আবশ্যক")
+    })?;
+    domain::validate_flash_window(starts_at.timestamp(), ends_at.timestamp())
         .map_err(ApiError::bad_request)?;
     let is_active = input.is_active.unwrap_or(true);
     let mut tx = pool
         .begin()
         .await
         .map_err(|e| ApiError::internal("begin flash sale transaction", e))?;
+    lock_flash_sale_writes(&mut tx).await?;
     if is_active {
-        refuse_overlapping_flash_sale(&mut tx, None, input.starts_at, input.ends_at).await?;
+        refuse_overlapping_flash_sale(&mut tx, None, starts_at, ends_at).await?;
     }
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO flash_sales (title, starts_at, ends_at, is_active) \
          VALUES ($1, $2, $3, $4) RETURNING id",
     )
     .bind(&title)
-    .bind(input.starts_at)
-    .bind(input.ends_at)
+    .bind(starts_at)
+    .bind(ends_at)
     .bind(is_active)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| ApiError::internal("create flash sale", e))?;
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "flash_sale.create",
+        "flash_sale",
+        Some(&id.to_string()),
+        Some(serde_json::json!({
+            "title": title,
+            "is_active": is_active,
+            "starts_at": starts_at.to_rfc3339(),
+            "ends_at": ends_at.to_rfc3339(),
+        })),
+    )
+    .await?;
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("commit flash sale", e))?;
     get_flash_sale(pool, id).await
 }
 
-/// Update a flash sale: provided fields override, the merged
-/// window is re-validated, and re-activating (or moving) a
-/// sale into another active sale's window is refused with
-/// the sale itself excluded from the overlap check.
+/// The audit + notice snapshot of one flash sale's stored
+/// fields (the `flash_sale.update` before/after shape).
+fn flash_sale_fields_json(sale: &FlashSale) -> serde_json::Value {
+    serde_json::json!({
+        "title": sale.title,
+        "starts_at": sale.starts_at.to_rfc3339(),
+        "ends_at": sale.ends_at.to_rfc3339(),
+        "is_active": sale.is_active,
+    })
+}
+
+/// Update a flash sale (admin flash sales remake):
+/// provided fields override, absent fields keep their
+/// stored values, and the MERGED row must pass the same
+/// validation as a create. The mutation canon applies:
+/// the write serialises on the advisory lock (the overlap
+/// gate's anchor) and merges over the row locked
+/// `FOR UPDATE` — before the remake the merge read an
+/// unlocked snapshot on the pool, so two concurrent
+/// updates silently overwrote each other whole-row
+/// (including a silent reactivation) and an update racing
+/// a delete committed into a sale that no longer existed.
+/// A patch whose merged, validated result equals the
+/// stored row in every field is a no-op — a 409 that
+/// writes NOTHING (no `updated_at` bump, no audit row;
+/// the coupon-terms precedent). A real change writes the
+/// row and ONE `flash_sale.update` audit row with the
+/// changed keys AND the full before/after in the same
+/// transaction: a window or flag edit on a live sale is a
+/// money event (it reprices unsold units, or ends the
+/// sale outright), so the log carries the values.
+///
+/// Switching a sale OFF is the kill switch: prices revert
+/// to base from the next request, the home flash block
+/// and the overview's live-sale line go dark, and every
+/// affected seller is told in this same transaction (the
+/// `flash_sale_update` notice) — before the remake the
+/// seller learned nothing and their read-only view simply
+/// went blank. Deactivation keeps the items, and
+/// reactivation restores the sale exactly (subject to the
+/// overlap gate).
 pub async fn update_flash_sale(
     pool: &PgPool,
+    admin_id: Uuid,
     id: Uuid,
     patch: UpdateFlashSaleInput,
 ) -> Result<FlashSale, ApiError> {
-    let existing = get_flash_sale(pool, id).await?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin flash sale update transaction", e))?;
+    lock_flash_sale_writes(&mut tx).await?;
+    let existing = load_flash_sale_for_update(&mut tx, id).await?;
     let title = match patch.title.as_deref() {
         Some(raw) => domain::validate_merch_title(raw).map_err(ApiError::bad_request)?,
         None => existing.title.clone(),
@@ -2780,10 +3215,25 @@ pub async fn update_flash_sale(
     let is_active = patch.is_active.unwrap_or(existing.is_active);
     domain::validate_flash_window(starts_at.timestamp(), ends_at.timestamp())
         .map_err(ApiError::bad_request)?;
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|e| ApiError::internal("begin flash sale update transaction", e))?;
+    let mut changed_keys: Vec<&str> = Vec::new();
+    if title != existing.title {
+        changed_keys.push("title");
+    }
+    if starts_at != existing.starts_at {
+        changed_keys.push("starts_at");
+    }
+    if ends_at != existing.ends_at {
+        changed_keys.push("ends_at");
+    }
+    if is_active != existing.is_active {
+        changed_keys.push("is_active");
+    }
+    if changed_keys.is_empty() {
+        return Err(ApiError::conflict(
+            "ফ্ল্যাশ সেলটি ইতিমধ্যে এমনই আছে — কোনো পরিবর্তন হয়নি \
+             (the flash sale already has these values — nothing changed)",
+        ));
+    }
     if is_active {
         refuse_overlapping_flash_sale(&mut tx, Some(id), starts_at, ends_at).await?;
     }
@@ -2799,38 +3249,289 @@ pub async fn update_flash_sale(
     .execute(&mut *tx)
     .await
     .map_err(|e| ApiError::internal("update flash sale", e))?;
+    let after = FlashSale {
+        title: title.clone(),
+        starts_at,
+        ends_at,
+        is_active,
+        ..existing.clone()
+    };
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "flash_sale.update",
+        "flash_sale",
+        Some(&id.to_string()),
+        Some(serde_json::json!({
+            "changed_keys": changed_keys,
+            "before": flash_sale_fields_json(&existing),
+            "after": flash_sale_fields_json(&after),
+        })),
+    )
+    .await?;
+    // The kill switch announces itself: switching OFF a
+    // sale whose window has not yet ended removes a live
+    // or upcoming price from every item's product, and
+    // each affected owner hears about each of their
+    // products in this transaction. (An already-expired
+    // sale's flag flip changes no price, present or
+    // future, and notifies nobody.)
+    if existing.is_active && !is_active && ends_at > Utc::now() {
+        let rows: Vec<FlashItemOwnerRow> = sqlx::query_as(
+            "SELECT fsi.product_id, p.title AS product_title, p.store_id, \
+             s.name AS store_name \
+             FROM flash_sale_items fsi \
+             JOIN products p ON p.id = fsi.product_id \
+             JOIN stores s ON s.id = p.store_id \
+             WHERE fsi.flash_sale_id = $1 ORDER BY p.title ASC",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("load flash items for deactivation notice", e))?;
+        for row in &rows {
+            crate::notices::enqueue_flash_sale_update_notice(
+                &mut tx,
+                row.store_id,
+                &row.store_name,
+                row.product_id,
+                &row.product_title,
+                &title,
+                "সেলটি প্ল্যাটফর্ম বন্ধ করে দিয়েছে — পণ্যটি এখন থেকে স্বাভাবিক মূল্যে বিক্রি হবে। \
+                 (The platform has switched this sale off — the product sells at its normal price now.)",
+            )
+            .await?;
+        }
+    }
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("commit flash sale update", e))?;
     get_flash_sale(pool, id).await
 }
 
-/// Delete a flash sale (its items cascade). Deleting the
-/// live sale ends it immediately — resolution simply finds
-/// no sale from the next request on.
-pub async fn delete_flash_sale(pool: &PgPool, id: Uuid) -> Result<(), ApiError> {
-    let existing = get_flash_sale(pool, id).await?;
+/// One flash item's product + owning-store facts, as the
+/// seller-notice call sites load them.
+#[derive(Debug, FromRow)]
+struct FlashItemOwnerRow {
+    product_id: Uuid,
+    product_title: String,
+    store_id: Uuid,
+    store_name: String,
+}
+
+/// Delete a flash sale (admin flash sales remake). Hard
+/// delete stays: a sale is platform-owned merchandising —
+/// no order references it (order items are value
+/// snapshots with no flash foreign key) — and switching
+/// off (`is_active`) is the reversible removal the UI
+/// offers first. What the remake changes is the
+/// accountability, and one real loss the old path hid:
+/// the sold aggregate JOINS the sale and item rows, so
+/// the moment they are deleted the sale's sold history
+/// becomes unrecoverable — nobody could ever again say
+/// what the sale sold. The delete therefore runs in ONE
+/// transaction under the row lock (before the remake it
+/// had no transaction at all, and two concurrent deletes
+/// both reported success), computes each item's sold
+/// count BEFORE the rows go, and writes it all into the
+/// `flash_sale.delete` audit snapshot — the audit log is
+/// the surviving record. Every affected seller is told
+/// in the same transaction. Deleting the live sale ends
+/// it immediately — resolution simply finds no sale from
+/// the next request on; placed orders keep their
+/// snapshot prices, untouched.
+pub async fn delete_flash_sale(pool: &PgPool, admin_id: Uuid, id: Uuid) -> Result<(), ApiError> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin flash sale delete transaction", e))?;
+    let existing = load_flash_sale_for_update(&mut tx, id).await?;
+    #[derive(FromRow)]
+    struct DeleteItemRow {
+        product_id: Uuid,
+        product_title: String,
+        sale_price_poisha: i64,
+        stock_cap: Option<i32>,
+        store_id: Uuid,
+        store_name: String,
+    }
+    let rows: Vec<DeleteItemRow> = sqlx::query_as(
+        "SELECT fsi.product_id, p.title AS product_title, \
+         fsi.sale_price_poisha, fsi.stock_cap, p.store_id, s.name AS store_name \
+         FROM flash_sale_items fsi \
+         JOIN products p ON p.id = fsi.product_id \
+         JOIN stores s ON s.id = p.store_id \
+         WHERE fsi.flash_sale_id = $1 ORDER BY p.title ASC",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("load flash items for delete", e))?;
+    let product_ids: Vec<Uuid> = rows.iter().map(|row| row.product_id).collect();
+    let sold = flash_units_sold_on(&mut tx, id, &product_ids).await?;
+    let items_json: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "product_id": row.product_id,
+                "product_title": row.product_title,
+                "sale_price_poisha": row.sale_price_poisha,
+                "stock_cap": row.stock_cap,
+                "sold_at_sale": sold.get(&row.product_id).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+    // Sellers are told only when the delete removes a
+    // live or upcoming price (the deactivation rule): an
+    // inactive or already-expired sale's deletion changes
+    // no price, present or future, and notifies nobody.
+    if existing.is_active && existing.ends_at > Utc::now() {
+        for row in &rows {
+            crate::notices::enqueue_flash_sale_update_notice(
+                &mut tx,
+                row.store_id,
+                &row.store_name,
+                row.product_id,
+                &row.product_title,
+                &existing.title,
+                "সেলটি প্ল্যাটফর্ম মুছে দিয়েছে — পণ্যটি এখন থেকে স্বাভাবিক মূল্যে বিক্রি হবে। \
+                 (The platform has deleted this sale — the product sells at its normal price now.)",
+            )
+            .await?;
+        }
+    }
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "flash_sale.delete",
+        "flash_sale",
+        Some(&id.to_string()),
+        Some(serde_json::json!({
+            "title": existing.title,
+            "is_active": existing.is_active,
+            "starts_at": existing.starts_at.to_rfc3339(),
+            "ends_at": existing.ends_at.to_rfc3339(),
+            "item_count": rows.len(),
+            "items": items_json,
+        })),
+    )
+    .await?;
     sqlx::query("DELETE FROM flash_sales WHERE id = $1")
-        .bind(existing.id)
-        .execute(pool)
+        .bind(id)
+        .execute(&mut *tx)
         .await
         .map_err(|e| ApiError::internal("delete flash sale", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("commit flash sale delete", e))?;
     Ok(())
 }
 
-/// Replace a flash sale's items, in ONE transaction. Every
-/// item is validated against its product's CURRENT base
-/// price (the domain rule: a genuine reduction only) and its
-/// cap against the domain cap rule; a product named twice,
-/// a missing product, or a non-reduction price fails the
-/// whole replace with the reason — a half-applied item list
+/// One outgoing flash item's stored terms plus its
+/// product + owning-store facts, as the item-set diff
+/// loads them.
+#[derive(Debug, FromRow)]
+struct OutgoingFlashItem {
+    product_id: Uuid,
+    product_title: String,
+    store_id: Uuid,
+    store_name: String,
+    sale_price_poisha: i64,
+    stock_cap: Option<i32>,
+}
+
+/// One validated incoming flash item, with its product's
+/// facts (the facts ride along so the diff, the audit
+/// detail and the seller notices never re-read them).
+struct ValidatedFlashItem {
+    product_id: Uuid,
+    product_title: String,
+    store_id: Uuid,
+    store_name: String,
+    sale_price_poisha: i64,
+    stock_cap: Option<i32>,
+}
+
+/// One entry of the item-set diff: a product whose sale
+/// terms this replace actually changes. Unchanged items
+/// produce no entry — no audit noise, no seller notice.
+struct FlashItemChange {
+    product_id: Uuid,
+    product_title: String,
+    store_id: Uuid,
+    store_name: String,
+    /// `added` | `removed` | `changed`.
+    change: &'static str,
+    before: Option<(i64, Option<i32>)>,
+    after: Option<(i64, Option<i32>)>,
+    /// Units the OUTGOING terms had sold (at the old
+    /// price; 0 for an addition — counted at the new
+    /// price, the count the resolution will see).
+    sold_at_sale_before: i64,
+    /// The seller-notice text describing this change.
+    note: String,
+}
+
+/// The cap as notice text: the number, or "uncapped".
+fn flash_cap_text(cap: Option<i32>) -> String {
+    match cap {
+        Some(value) => value.to_string(),
+        None => "সীমাহীন (uncapped)".to_string(),
+    }
+}
+
+/// Replace a flash sale's items, in ONE transaction
+/// (admin flash sales remake). Every item is validated
+/// against its product's CURRENT base price (the domain
+/// rule: a genuine reduction only) and its cap against
+/// the domain cap rule; a product named twice, a missing
+/// product, or a non-reduction price fails the whole
+/// replace with the reason — a half-applied item list
 /// would be a price event nobody approved.
+///
+/// The remake's changes, on top of the settled W52/W54
+/// behaviour (which is untouched: admission stays
+/// existence-only, the follower alert fires only for
+/// products NEWLY joining a sale live at set time):
+///
+/// - The sale row is locked `FOR UPDATE` as the first
+///   read — before the remake the sale was loaded on the
+///   pool, unlocked, so an item-set racing a delete wrote
+///   its items into a sale that was already gone (an FK
+///   500) and two racing item-sets could interleave into
+///   a union neither admin sent.
+/// - THE CAP GUARDRAIL: an item whose terms change (or a
+///   new item) may not carry a cap below the units
+///   already sold AT THE PRICE BEING SET — counted by
+///   the cap aggregate with the price as a parameter, the
+///   exact count the resolution will see the moment the
+///   replace commits. Before the remake a cap could be
+///   shrunk below the sold count and the sale silently
+///   exhausted itself; a contradiction is now a 400
+///   naming both figures. A cap EQUAL to the sold count
+///   is allowed (exhausted, but not contradictory), and
+///   an UNCHANGED item is never refused — the overshoot
+///   rule means sold can legitimately exceed an untouched
+///   cap, and re-saving the same set must stay possible.
+/// - The replace is audited (`flash_sale.set_items`, the
+///   changed entries with before/after terms and the
+///   outgoing sold count) and every affected seller is
+///   told in the same transaction (`flash_sale_update`):
+///   on a live sale this write reprices unsold units the
+///   instant it commits — checkout resolves at placement
+///   — so the seller whose price just moved hears about
+///   it from the platform, not from a buyer. A reprice
+///   also restarts the item's cap count at the new price
+///   (the aggregate counts units sold AT the item's
+///   current price — the settled W52 definition, NOT
+///   changed here); the outgoing count survives in the
+///   audit detail, and the admin page says it plainly.
 pub async fn set_flash_sale_items(
     pool: &PgPool,
+    admin_id: Uuid,
     sale_id: Uuid,
     items: Vec<FlashSaleItemInput>,
-) -> Result<FlashSaleDetail, ApiError> {
-    let sale = get_flash_sale(pool, sale_id).await?;
+) -> Result<AdminFlashSaleDetail, ApiError> {
     let mut seen = std::collections::HashSet::new();
     for item in &items {
         if !seen.insert(item.product_id) {
@@ -2845,16 +3546,34 @@ pub async fn set_flash_sale_items(
         .begin()
         .await
         .map_err(|e| ApiError::internal("begin flash items transaction", e))?;
+    let sale = load_flash_sale_for_update(&mut tx, sale_id).await?;
+    // The outgoing set, with the facts the diff needs.
+    let outgoing: Vec<OutgoingFlashItem> = sqlx::query_as(
+        "SELECT fsi.product_id, p.title AS product_title, p.store_id, \
+         s.name AS store_name, fsi.sale_price_poisha, fsi.stock_cap \
+         FROM flash_sale_items fsi \
+         JOIN products p ON p.id = fsi.product_id \
+         JOIN stores s ON s.id = p.store_id \
+         WHERE fsi.flash_sale_id = $1",
+    )
+    .bind(sale_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("load outgoing flash sale items", e))?;
+    let outgoing_ids: Vec<Uuid> = outgoing.iter().map(|row| row.product_id).collect();
+    let sold_outgoing = flash_units_sold_on(&mut tx, sale_id, &outgoing_ids).await?;
     // Validate everything before writing anything.
-    let mut validated: Vec<(Uuid, i64, Option<i32>)> = Vec::with_capacity(items.len());
+    let mut validated: Vec<ValidatedFlashItem> = Vec::with_capacity(items.len());
     for item in &items {
-        let base_price: Option<i64> =
-            sqlx::query_scalar("SELECT price_poisha FROM products WHERE id = $1")
-                .bind(item.product_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| ApiError::internal("load product for flash item", e))?;
-        let Some(base_price) = base_price else {
+        let product: Option<(String, Uuid, String, i64)> = sqlx::query_as(
+            "SELECT p.title, p.store_id, s.name, p.price_poisha \
+             FROM products p JOIN stores s ON s.id = p.store_id WHERE p.id = $1",
+        )
+        .bind(item.product_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("load product for flash item", e))?;
+        let Some((product_title, store_id, store_name, base_price)) = product else {
             return Err(ApiError::bad_request(format!(
                 "product {} does not exist — পণ্যটি পাওয়া যায়নি",
                 item.product_id
@@ -2879,35 +3598,182 @@ pub async fn set_flash_sale_items(
             ),
             None => None,
         };
-        validated.push((item.product_id, sale_price, cap));
+        validated.push(ValidatedFlashItem {
+            product_id: item.product_id,
+            product_title,
+            store_id,
+            store_name,
+            sale_price_poisha: sale_price,
+            stock_cap: cap,
+        });
     }
-    // Wave 54 extension: remember the outgoing item set —
-    // the follower alert below fires only for products
-    // that are NEW to the sale, so re-saving the same set
-    // (or repricing an existing item) never re-alerts.
-    let previous_ids: Vec<Uuid> =
-        sqlx::query_scalar("SELECT product_id FROM flash_sale_items WHERE flash_sale_id = $1")
-            .bind(sale_id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| ApiError::internal("load outgoing flash sale items", e))?;
+    // The diff, the cap guardrail, and the notice texts —
+    // all computed against the locked, outgoing state.
+    let mut changes: Vec<FlashItemChange> = Vec::new();
+    for item in &validated {
+        let old = outgoing.iter().find(|row| row.product_id == item.product_id);
+        let terms_changed = match old {
+            Some(row) => {
+                row.sale_price_poisha != item.sale_price_poisha || row.stock_cap != item.stock_cap
+            }
+            None => true,
+        };
+        if !terms_changed {
+            continue;
+        }
+        let sold_at_new_price = flash_units_sold_at_price_on(
+            &mut tx,
+            item.product_id,
+            sale.starts_at,
+            sale.ends_at,
+            item.sale_price_poisha,
+        )
+        .await?;
+        if let Some(cap) = item.stock_cap {
+            if i64::from(cap) < sold_at_new_price {
+                return Err(ApiError::bad_request(format!(
+                    "the stock cap {cap} for \"{}\" is below the {sold_at_new_price} units \
+                     already sold at this price — \
+                     \"{}\"-এর স্টক ক্যাপ {cap} এই দামে ইতিমধ্যে বিক্রি হওয়া \
+                     {sold_at_new_price}টির চেয়ে কম হতে পারে না",
+                    item.product_title, item.product_title
+                )));
+            }
+        }
+        let (change, before, sold_before, note) = match old {
+            None => (
+                "added",
+                None,
+                sold_at_new_price,
+                format!(
+                    "পণ্যটি সেলে যোগ করা হয়েছে। সেল মূল্য: {}। \
+                     (Added to the sale at {}.)",
+                    domain::format_taka(item.sale_price_poisha),
+                    domain::format_taka(item.sale_price_poisha)
+                ),
+            ),
+            Some(row) => {
+                let mut parts: Vec<String> = Vec::new();
+                if row.sale_price_poisha != item.sale_price_poisha {
+                    parts.push(format!(
+                        "সেল মূল্য বদলেছে: {} → {}।",
+                        domain::format_taka(row.sale_price_poisha),
+                        domain::format_taka(item.sale_price_poisha)
+                    ));
+                }
+                if row.stock_cap != item.stock_cap {
+                    parts.push(format!(
+                        "স্টক ক্যাপ বদলেছে: {} → {}।",
+                        flash_cap_text(row.stock_cap),
+                        flash_cap_text(item.stock_cap)
+                    ));
+                }
+                (
+                    "changed",
+                    Some((row.sale_price_poisha, row.stock_cap)),
+                    sold_outgoing.get(&item.product_id).copied().unwrap_or(0),
+                    parts.join(" "),
+                )
+            }
+        };
+        changes.push(FlashItemChange {
+            product_id: item.product_id,
+            product_title: item.product_title.clone(),
+            store_id: item.store_id,
+            store_name: item.store_name.clone(),
+            change,
+            before,
+            after: Some((item.sale_price_poisha, item.stock_cap)),
+            sold_at_sale_before: sold_before,
+            note,
+        });
+    }
+    for row in &outgoing {
+        if !validated.iter().any(|item| item.product_id == row.product_id) {
+            changes.push(FlashItemChange {
+                product_id: row.product_id,
+                product_title: row.product_title.clone(),
+                store_id: row.store_id,
+                store_name: row.store_name.clone(),
+                change: "removed",
+                before: Some((row.sale_price_poisha, row.stock_cap)),
+                after: None,
+                sold_at_sale_before: sold_outgoing
+                    .get(&row.product_id)
+                    .copied()
+                    .unwrap_or(0),
+                note: "পণ্যটি সেল থেকে সরানো হয়েছে — এখন থেকে স্বাভাবিক মূল্যে বিক্রি হবে। \
+                       (Removed from the sale — the product sells at its normal price now.)"
+                    .to_string(),
+            });
+        }
+    }
+    // The replace itself (the settled shape: clear, then
+    // insert the validated set).
     sqlx::query("DELETE FROM flash_sale_items WHERE flash_sale_id = $1")
         .bind(sale_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| ApiError::internal("clear flash sale items", e))?;
-    for (product_id, sale_price, cap) in &validated {
+    for item in &validated {
         sqlx::query(
             "INSERT INTO flash_sale_items (flash_sale_id, product_id, sale_price_poisha, stock_cap) \
              VALUES ($1, $2, $3, $4)",
         )
         .bind(sale_id)
-        .bind(product_id)
-        .bind(sale_price)
-        .bind(cap)
+        .bind(item.product_id)
+        .bind(item.sale_price_poisha)
+        .bind(item.stock_cap)
         .execute(&mut *tx)
         .await
         .map_err(|e| ApiError::internal("insert flash sale item", e))?;
+    }
+    let change_json: Vec<serde_json::Value> = changes
+        .iter()
+        .map(|change| {
+            let terms = |terms: &Option<(i64, Option<i32>)>| match terms {
+                Some((price, cap)) => serde_json::json!({
+                    "sale_price_poisha": price,
+                    "stock_cap": cap,
+                }),
+                None => serde_json::Value::Null,
+            };
+            serde_json::json!({
+                "product_id": change.product_id,
+                "product_title": change.product_title,
+                "change": change.change,
+                "before": terms(&change.before),
+                "after": terms(&change.after),
+                "sold_at_sale_before": change.sold_at_sale_before,
+            })
+        })
+        .collect();
+    record_admin_action(
+        &mut *tx,
+        admin_id,
+        "flash_sale.set_items",
+        "flash_sale",
+        Some(&sale_id.to_string()),
+        Some(serde_json::json!({
+            "item_count": validated.len(),
+            "previous_item_count": outgoing.len(),
+            "items": change_json,
+        })),
+    )
+    .await?;
+    // Every affected seller hears about their own product's
+    // change in this same transaction.
+    for change in &changes {
+        crate::notices::enqueue_flash_sale_update_notice(
+            &mut tx,
+            change.store_id,
+            &change.store_name,
+            change.product_id,
+            &change.product_title,
+            &sale.title,
+            &change.note,
+        )
+        .await?;
     }
     // Wave 54 extension: when the sale is LIVE right now,
     // followers of the newly-added products' stores get
@@ -2919,8 +3785,8 @@ pub async fn set_flash_sale_items(
     if sale.is_active && sale.starts_at <= now && now < sale.ends_at {
         let new_ids: Vec<Uuid> = validated
             .iter()
-            .map(|(product_id, _, _)| *product_id)
-            .filter(|product_id| !previous_ids.contains(product_id))
+            .map(|item| item.product_id)
+            .filter(|product_id| !outgoing_ids.contains(product_id))
             .collect();
         if !new_ids.is_empty() {
             crate::notices::enqueue_store_flash_sale_notices(
@@ -2935,16 +3801,23 @@ pub async fn set_flash_sale_items(
     tx.commit()
         .await
         .map_err(|e| ApiError::internal("commit flash sale items", e))?;
-    flash_sale_detail(pool, sale_id).await
+    admin_flash_sale_detail(pool, sale_id).await
 }
 
 // Flash sale request shapes
 
 #[derive(Deserialize)]
 pub struct CreateFlashSaleInput {
-    pub title: String,
-    pub starts_at: DateTime<Utc>,
-    pub ends_at: DateTime<Utc>,
+    // Options so a missing title or bound reaches the
+    // service validation as a JSON 400 instead of dying
+    // in the body extractor as a plain-text rejection
+    // (the remade surfaces' pattern). Both bounds stay
+    // REQUIRED — a flash sale with no end is not a flash
+    // sale; the requirement is just enforced in the
+    // service now, with a bilingual reason.
+    pub title: Option<String>,
+    pub starts_at: Option<DateTime<Utc>>,
+    pub ends_at: Option<DateTime<Utc>>,
     pub is_active: Option<bool>,
 }
 
@@ -2968,26 +3841,70 @@ pub struct SetFlashSaleItemsInput {
     pub items: Vec<FlashSaleItemInput>,
 }
 
+/// The admin flash-sale-list query (admin flash sales
+/// remake): the filters are Strings parsed and validated
+/// inside the handler, so a malformed value is the
+/// handler's JSON 400, never a plain-text extractor
+/// rejection.
+#[derive(Deserialize)]
+pub struct FlashSaleListQuery {
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+    pub status: Option<String>,
+    pub q: Option<String>,
+    pub sort: Option<String>,
+}
+
 // Flash sale handlers (thin; every one behind the admin guard)
 
 pub async fn list_flash_sales_handler(
     State(state): State<AppState>,
     user: AuthUser,
-    Query(query): Query<MerchListQuery>,
-) -> Result<Json<FlashSaleList>, ApiError> {
+    Query(query): Query<FlashSaleListQuery>,
+) -> Result<Json<AdminFlashSaleList>, ApiError> {
     require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    Ok(Json(list_flash_sales(pool, query.page, query.limit).await?))
+    // Fail-closed filters: an unknown status or sort is a
+    // 400 naming the allowed set, never a silent ignore.
+    let status = match query.status.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some("live") => Some("live".to_string()),
+        Some("scheduled") => Some("scheduled".to_string()),
+        Some("expired") => Some("expired".to_string()),
+        Some("inactive") => Some("inactive".to_string()),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "status must be one of: live, scheduled, expired, inactive",
+            ))
+        }
+    };
+    let sort = domain::validate_flash_list_sort(query.sort.as_deref())
+        .map_err(ApiError::bad_request)?;
+    let q = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    Ok(Json(
+        list_flash_sales(
+            pool,
+            query.page,
+            query.limit,
+            FlashSaleListFilters { status, q, sort },
+        )
+        .await?,
+    ))
 }
 
 pub async fn get_flash_sale_handler(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
-) -> Result<Json<FlashSaleDetail>, ApiError> {
+) -> Result<Json<AdminFlashSaleDetail>, ApiError> {
     require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    Ok(Json(flash_sale_detail(pool, id).await?))
+    Ok(Json(admin_flash_sale_detail(pool, id).await?))
 }
 
 pub async fn create_flash_sale_handler(
@@ -2995,9 +3912,9 @@ pub async fn create_flash_sale_handler(
     user: AuthUser,
     Json(input): Json<CreateFlashSaleInput>,
 ) -> Result<(StatusCode, Json<FlashSale>), ApiError> {
-    require_admin(&state, &user).await?;
+    let admin = require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    let sale = create_flash_sale(pool, input).await?;
+    let sale = create_flash_sale(pool, admin.id, input).await?;
     Ok((StatusCode::CREATED, Json(sale)))
 }
 
@@ -3007,9 +3924,9 @@ pub async fn update_flash_sale_handler(
     Path(id): Path<Uuid>,
     Json(patch): Json<UpdateFlashSaleInput>,
 ) -> Result<Json<FlashSale>, ApiError> {
-    require_admin(&state, &user).await?;
+    let admin = require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    Ok(Json(update_flash_sale(pool, id, patch).await?))
+    Ok(Json(update_flash_sale(pool, admin.id, id, patch).await?))
 }
 
 pub async fn delete_flash_sale_handler(
@@ -3017,9 +3934,9 @@ pub async fn delete_flash_sale_handler(
     user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&state, &user).await?;
+    let admin = require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    delete_flash_sale(pool, id).await?;
+    delete_flash_sale(pool, admin.id, id).await?;
     Ok(Json(serde_json::json!({ "deleted": true, "id": id })))
 }
 
@@ -3028,10 +3945,10 @@ pub async fn set_flash_sale_items_handler(
     user: AuthUser,
     Path(id): Path<Uuid>,
     Json(input): Json<SetFlashSaleItemsInput>,
-) -> Result<Json<FlashSaleDetail>, ApiError> {
-    require_admin(&state, &user).await?;
+) -> Result<Json<AdminFlashSaleDetail>, ApiError> {
+    let admin = require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    Ok(Json(set_flash_sale_items(pool, id, input.items).await?))
+    Ok(Json(set_flash_sale_items(pool, admin.id, id, input.items).await?))
 }
 
 // ---------------------------------------------------------------------------

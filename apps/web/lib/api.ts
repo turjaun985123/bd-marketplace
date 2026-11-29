@@ -7914,11 +7914,50 @@ export interface FlashSale {
   updated_at: string;
 }
 
-export interface FlashSaleList {
-  items: FlashSale[];
+/** One flash sale as the ADMIN surface serves it: the sale
+ * plus its server-derived lifecycle (admin flash sales
+ * remake — the page no longer re-derives it in the browser). */
+export interface AdminFlashSale extends FlashSale {
+  /** live | scheduled | expired | inactive. */
+  status: string;
+}
+
+/** The admin flash-sale queue's whole-queue summary. */
+export interface AdminFlashSaleSummary {
+  total: number;
+  live: number;
+  scheduled: number;
+  expired: number;
+  inactive: number;
+  empty: number;
+  items_total: number;
+  units_sold_total: number;
+  ending_within_24h: number;
+  ending_within_7d: number;
+}
+
+export interface AdminFlashSaleList {
+  items: AdminFlashSale[];
   total: number;
   page: number;
   limit: number;
+  summary: AdminFlashSaleSummary;
+}
+
+/** The reader-facing label for one flash-sale lifecycle. */
+export function flashSaleStatusLabel(status: string): string {
+  switch (status) {
+    case "live":
+      return "এখন লাইভ — Live now";
+    case "scheduled":
+      return "সময়সূচিতে — Scheduled";
+    case "expired":
+      return "মেয়াদ শেষ — Expired";
+    case "inactive":
+      return "বন্ধ — Inactive";
+    default:
+      return status;
+  }
 }
 
 /** One flash sale item in the admin editor: terms + live cap accounting. */
@@ -7932,9 +7971,25 @@ export interface FlashSaleItemView {
   cap_remaining: number | null;
 }
 
-/** A flash sale plus its item views. */
-export interface FlashSaleDetail extends FlashSale {
-  items: FlashSaleItemView[];
+/** One flash sale item in the ADMIN detail: the editor's
+ * view plus the owning store and the visibility facts —
+ * a live sale can carry an item nobody can buy (draft,
+ * taken down, suspended store), and the detail says so. */
+export interface AdminFlashSaleItemView extends FlashSaleItemView {
+  store_id: string;
+  store_slug: string;
+  store_name: string;
+  product_status: string;
+  store_status: string;
+  admin_hidden_at: string | null;
+  publicly_visible: boolean;
+}
+
+/** A flash sale's admin detail: sale + items + audit history. */
+export interface AdminFlashSaleDetail extends AdminFlashSale {
+  items: AdminFlashSaleItemView[];
+  units_sold_total: number;
+  audit_entries: AdminAuditEntry[];
 }
 
 export interface FlashSaleInput {
@@ -7951,14 +8006,23 @@ export interface FlashSaleItemInput {
   stock_cap?: number | null;
 }
 
-/** GET /v1/admin/flash-sales — newest window first. */
+/** GET /v1/admin/flash-sales — the admin queue (filters + whole-queue summary). */
 export function listAdminFlashSales(
   token: string,
-  params?: { page?: number; limit?: number }
-): Promise<FlashSaleList> {
+  params?: {
+    page?: number;
+    limit?: number;
+    status?: string;
+    q?: string;
+    sort?: string;
+  }
+): Promise<AdminFlashSaleList> {
   const search = new URLSearchParams();
   if (params?.page) search.set("page", String(params.page));
   if (params?.limit) search.set("limit", String(params.limit));
+  if (params?.status) search.set("status", params.status);
+  if (params?.q) search.set("q", params.q);
+  if (params?.sort) search.set("sort", params.sort);
   const qs = search.toString();
   return call(`/v1/admin/flash-sales${qs ? `?${qs}` : ""}`, { token });
 }
@@ -7971,11 +8035,11 @@ export function createAdminFlashSale(
   return call("/v1/admin/flash-sales", { method: "POST", token, body: input });
 }
 
-/** GET /v1/admin/flash-sales/:id — the sale + item views. */
+/** GET /v1/admin/flash-sales/:id — the sale + item views + audit history. */
 export function getAdminFlashSale(
   token: string,
   id: string
-): Promise<FlashSaleDetail> {
+): Promise<AdminFlashSaleDetail> {
   return call(`/v1/admin/flash-sales/${id}`, { token });
 }
 
@@ -8009,7 +8073,7 @@ export function setAdminFlashSaleItems(
   token: string,
   id: string,
   items: FlashSaleItemInput[]
-): Promise<FlashSaleDetail> {
+): Promise<AdminFlashSaleDetail> {
   return call(`/v1/admin/flash-sales/${id}/items`, {
     method: "PUT",
     token,

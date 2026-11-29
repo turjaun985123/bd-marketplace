@@ -5064,6 +5064,24 @@ pub const NOTIFICATION_GIFT_CARD_ENABLED: &str = "gift_card_enabled";
 /// liability, so the owner hears about every one, in
 /// either direction.
 pub const NOTIFICATION_GIFT_CARD_ADJUSTED: &str = "gift_card_adjusted";
+/// Admin flash sales remake: an admin changed the flash
+/// sale terms of one of a store's products — the product
+/// joined a sale, its sale price or stock cap changed,
+/// it was removed, or the sale carrying it was switched
+/// off or deleted. A flash price REPLACES the product's
+/// base price everywhere (cart, checkout snapshot,
+/// payout basis), so a platform edit here rewrites what
+/// the seller's product sells for — the owner hears
+/// about every change, in the mutation's own
+/// transaction, exactly like the coupon and gift-card
+/// admin kinds. The body names the product and the sale
+/// via [`NotificationVars::product_title`] /
+/// [`NotificationVars::sale_title`] and carries the
+/// change itself via [`NotificationVars::note`]
+/// (system-composed, truncated for SMS). Placed orders
+/// are never repriced by such an edit — their snapshots
+/// stand — and the template claims nothing else.
+pub const NOTIFICATION_FLASH_SALE_UPDATE: &str = "flash_sale_update";
 
 /// The values a notification template renders (Wave 29).
 /// Every field is optional in effect: a kind uses the fields
@@ -5471,6 +5489,38 @@ pub fn render_body(kind: &str, vars: &NotificationVars) -> String {
                     "BD Marketplace: প্ল্যাটফর্ম আপনার স্টোর {store}-এর গিফট কার্ড ••{}-এর ব্যালেন্স সংশোধন করেছে।{note}",
                     vars.card_last4
                 ),
+            }
+        }
+        NOTIFICATION_FLASH_SALE_UPDATE => {
+            // The note is the change itself, composed by
+            // the API (added / price or cap changed /
+            // removed / sale switched off or deleted); the
+            // SMS carries it truncated. The wording claims
+            // only what is true: the platform changed the
+            // terms, and — when the sale is live — the new
+            // price applies to units not yet sold; orders
+            // already placed keep their snapshot price.
+            let note = if vars.note.is_empty() {
+                String::new()
+            } else {
+                let text: String = vars.note.chars().take(120).collect();
+                let ellipsis = if vars.note.chars().count() > 120 { "…" } else { "" };
+                format!(" {text}{ellipsis}")
+            };
+            if vars.product_title.is_empty() {
+                format!(
+                    "BD Marketplace: প্ল্যাটফর্ম আপনার স্টোর {store}-এর একটি পণ্যের ফ্ল্যাশ-সেল শর্ত বদলেছে।{note}"
+                )
+            } else if vars.sale_title.is_empty() {
+                format!(
+                    "BD Marketplace: প্ল্যাটফর্ম আপনার স্টোর {store}-এর পণ্য \"{}\"-এর ফ্ল্যাশ-সেল শর্ত বদলেছে।{note}",
+                    vars.product_title
+                )
+            } else {
+                format!(
+                    "BD Marketplace: প্ল্যাটফর্ম \"{}\" ফ্ল্যাশ সেলে আপনার স্টোর {store}-এর পণ্য \"{}\"-এর শর্ত বদলেছে।{note}",
+                    vars.sale_title, vars.product_title
+                )
             }
         }
         _ => format!("BD Marketplace: অর্ডার #{short} সম্পর্কে একটি আপডেট আছে।"),
@@ -6790,6 +6840,66 @@ pub fn flash_sale_is_live(
     now_unix: i64,
 ) -> bool {
     is_active && starts_at_unix <= now_unix && now_unix < ends_at_unix
+}
+
+/// The admin lifecycle of a flash sale at `now` (unix
+/// seconds): exactly one of `"inactive"`, `"expired"`,
+/// `"scheduled"`, `"live"` (admin flash sales remake) —
+/// the [`banner_lifecycle`] vocabulary, so every
+/// merchandising queue names a window's state the same
+/// way. The active flag dominates — an off sale is
+/// inactive whatever its window says (a deactivated sale
+/// whose window has also passed is still "inactive": the
+/// flag is the admin's act, the window is the clock's).
+/// Of the rest, expiry is tested before scheduling: the
+/// two can never both hold for a stored row (the window
+/// rule forces starts < ends). `"live"` is exactly
+/// [`flash_sale_is_live`]; the other three are the three
+/// distinct reasons it can be false.
+pub fn flash_lifecycle(
+    is_active: bool,
+    starts_at_unix: i64,
+    ends_at_unix: i64,
+    now_unix: i64,
+) -> &'static str {
+    if !is_active {
+        return "inactive";
+    }
+    if now_unix >= ends_at_unix {
+        return "expired";
+    }
+    if now_unix < starts_at_unix {
+        return "scheduled";
+    }
+    "live"
+}
+
+/// The admin flash-sale queue's sort orders (admin flash
+/// sales remake). `WindowStart` is the pre-remake
+/// behaviour — newest window first — and the default.
+/// The API layer maps each variant to a fixed ORDER BY
+/// fragment — user input never reaches the SQL text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashSort {
+    WindowStart,
+    Newest,
+    Oldest,
+    EndingSoon,
+}
+
+/// Validate an admin flash-sale-list `sort` parameter
+/// (admin flash sales remake): absent means
+/// [`FlashSort::WindowStart`]; an unknown value is an
+/// error naming the allowed set, in the style of
+/// [`validate_banner_list_sort`].
+pub fn validate_flash_list_sort(sort: Option<&str>) -> Result<FlashSort, &'static str> {
+    match sort {
+        None | Some("window_start") => Ok(FlashSort::WindowStart),
+        Some("newest") => Ok(FlashSort::Newest),
+        Some("oldest") => Ok(FlashSort::Oldest),
+        Some("ending_soon") => Ok(FlashSort::EndingSoon),
+        Some(_) => Err("sort must be one of: window_start, newest, oldest, ending_soon"),
+    }
 }
 
 /// Do two half-open windows [a_start, a_end) and [b_start,
@@ -11443,6 +11553,35 @@ mod tests {
     }
 
     #[test]
+    fn flash_sale_admin_notice_bodies() {
+        let mut vars = NotificationVars {
+            store_name: "ঢাকা ফ্যাশন".to_string(),
+            product_title: "শাড়ি".to_string(),
+            sale_title: "ঈদ মেগা সেল".to_string(),
+            note: "সেল মূল্য বদলেছে: ৳1,800 → ৳1,500।".to_string(),
+            ..Default::default()
+        };
+        // Full form: sale, product and the change itself.
+        let body = render_body(NOTIFICATION_FLASH_SALE_UPDATE, &vars);
+        assert!(body.contains("ঈদ মেগা সেল"), "body: {body}");
+        assert!(body.contains("শাড়ি"), "body: {body}");
+        assert!(body.contains("সেল মূল্য বদলেছে"), "body: {body}");
+        // No sale title: the product still names the change.
+        vars.sale_title = String::new();
+        let body = render_body(NOTIFICATION_FLASH_SALE_UPDATE, &vars);
+        assert!(body.contains("ফ্ল্যাশ-সেল শর্ত বদলেছে"), "body: {body}");
+        // No product title either: the generic store line.
+        vars.product_title = String::new();
+        let body = render_body(NOTIFICATION_FLASH_SALE_UPDATE, &vars);
+        assert!(body.contains("একটি পণ্যের ফ্ল্যাশ-সেল শর্ত বদলেছে"), "body: {body}");
+        // A long note truncates at 120 characters with the
+        // ellipsis marker (the gift-card rule).
+        vars.note = "x".repeat(200);
+        let body = render_body(NOTIFICATION_FLASH_SALE_UPDATE, &vars);
+        assert!(body.contains('…'), "body: {body}");
+    }
+
+    #[test]
     fn coupon_discount_computation() {
         // Percent, uncapped and floored: 10% of 445,000 = 44,500.
         assert_eq!(compute_coupon_discount("percent", 10, None, 445_000), 44_500);
@@ -15154,6 +15293,40 @@ mod tests {
         assert!(!flash_sale_is_live(true, 1_000, 2_000, 999));
         assert!(!flash_sale_is_live(true, 1_000, 2_000, 2_000));
         assert!(!flash_sale_is_live(false, 1_000, 2_000, 1_500));
+    }
+
+    #[test]
+    fn flash_lifecycle_states() {
+        // Inactive dominates: an off sale is inactive in
+        // its window, before it, and after it (the flag is
+        // the admin's act; it outranks the clock).
+        assert_eq!(flash_lifecycle(false, 1_000, 2_000, 1_500), "inactive");
+        assert_eq!(flash_lifecycle(false, 1_000, 2_000, 500), "inactive");
+        assert_eq!(flash_lifecycle(false, 1_000, 2_000, 2_500), "inactive");
+        // Live is the half-open window: live AT the start
+        // instant, expired AT the end instant.
+        assert_eq!(flash_lifecycle(true, 1_000, 2_000, 1_000), "live");
+        assert_eq!(flash_lifecycle(true, 1_000, 2_000, 1_999), "live");
+        assert_eq!(flash_lifecycle(true, 1_000, 2_000, 999), "scheduled");
+        assert_eq!(flash_lifecycle(true, 1_000, 2_000, 2_000), "expired");
+        assert_eq!(flash_lifecycle(true, 1_000, 2_000, 9_999), "expired");
+    }
+
+    #[test]
+    fn flash_list_sort_validation() {
+        assert_eq!(validate_flash_list_sort(None), Ok(FlashSort::WindowStart));
+        assert_eq!(
+            validate_flash_list_sort(Some("window_start")),
+            Ok(FlashSort::WindowStart)
+        );
+        assert_eq!(validate_flash_list_sort(Some("newest")), Ok(FlashSort::Newest));
+        assert_eq!(validate_flash_list_sort(Some("oldest")), Ok(FlashSort::Oldest));
+        assert_eq!(
+            validate_flash_list_sort(Some("ending_soon")),
+            Ok(FlashSort::EndingSoon)
+        );
+        assert!(validate_flash_list_sort(Some("title")).is_err());
+        assert!(validate_flash_list_sort(Some("")).is_err());
     }
 
     #[test]

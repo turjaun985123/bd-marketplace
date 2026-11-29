@@ -109,9 +109,7 @@
 //!   `{image_source, width, height}`, `banner.image_delete`
 //!   — detail `{image_source}` (admin banners remake:
 //!   before it, NO merch mutation wrote an audit row at
-//!   all — banners are the family's first members;
-//!   flash sales still write none, a known gap their own
-//!   remake owns).
+//!   all — banners are the family's first members).
 //! - `collection.create` — target `collection`, detail
 //!   `{slug, title, position, is_active}` (the created
 //!   row's identity snapshot), `collection.update` —
@@ -130,6 +128,36 @@
 //!   themselves are the collection detail's business, not
 //!   the log's) (admin collections remake: before it, NO
 //!   collection mutation wrote an audit row at all).
+//! - `flash_sale.create` — target `flash_sale`, detail
+//!   `{title, is_active, starts_at, ends_at}` (the created
+//!   row's identity snapshot), `flash_sale.update` —
+//!   detail `{changed_keys, before, after}` (the changed
+//!   key NAMES plus the full before/after field sets: a
+//!   window or flag edit on a live sale is a money event
+//!   — it reprices unsold units or ends the sale — so the
+//!   log carries the values, the coupon-terms shape, not
+//!   keys alone), `flash_sale.delete` — detail `{title,
+//!   is_active, starts_at, ends_at, item_count, items}`
+//!   (a full snapshot incl. each item's terms and its
+//!   units sold at the sale price: the rows are gone
+//!   afterwards and the sold aggregate joins them, so
+//!   this detail is the ONLY surviving record of what
+//!   the sale sold — the category-delete rule),
+//!   `flash_sale.set_items` — detail `{item_count,
+//!   previous_item_count, items}` where `items` lists
+//!   ONLY the changed entries, each `{product_id,
+//!   product_title, change, before, after,
+//!   sold_at_sale_before}` (`change` is `added` /
+//!   `removed` / `changed`; `before` / `after` are the
+//!   item's `{sale_price_poisha, stock_cap}` or null on
+//!   the absent side; `sold_at_sale_before` is the units
+//!   the outgoing terms had sold — a reprice restarts
+//!   the cap count at the new price by the aggregate's
+//!   settled definition, so the old count is preserved
+//!   here) (admin flash sales remake: before it, NO
+//!   flash-sale mutation wrote an audit row at all — the
+//!   merch family's last gap, flagged by both the
+//!   banners and collections remakes).
 //! - `user.set_admin`, `user.unset_admin` — target `user`,
 //!   detail `{is_admin}` (admin users remake): the admin-flag
 //!   toggle is the platform's most privileged write, and

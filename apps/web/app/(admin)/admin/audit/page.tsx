@@ -41,6 +41,10 @@ const ACTION_OPTIONS = [
   "collection.delete",
   "collection.reorder",
   "collection.set_products",
+  "flash_sale.create",
+  "flash_sale.update",
+  "flash_sale.delete",
+  "flash_sale.set_items",
   "user.set_admin",
   "user.unset_admin",
 ];
@@ -65,10 +69,18 @@ export default function AdminAuditPage() {
 
 function detailSummary(detail: Record<string, unknown> | null): string {
   if (!detail) return "—";
+  // Nested values (a coupon's before/after terms, a flash
+  // sale's per-item changes) render as compact JSON —
+  // String(value) would print "[object Object]" and hide
+  // exactly the facts those details exist to carry.
+  const render = (value: unknown): string =>
+    typeof value === "object" && value !== null
+      ? JSON.stringify(value)
+      : String(value);
   const parts = Object.entries(detail).map(([key, value]) => {
     const rendered = Array.isArray(value)
-      ? value.join(", ")
-      : String(value);
+      ? value.map(render).join(", ")
+      : render(value);
     return `${key}: ${rendered}`;
   });
   return parts.length > 0 ? parts.join(" · ") : "—";

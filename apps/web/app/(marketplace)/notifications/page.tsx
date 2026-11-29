@@ -240,6 +240,8 @@ function kindLabel(kind: string): string {
       return "নতুন পোস্ট — New post";
     case "store_flash_sale":
       return "ফ্ল্যাশ সেল — Flash sale";
+    case "flash_sale_update":
+      return "ফ্ল্যাশ সেল আপডেট — Flash sale update";
     case "gift_card_expiring":
       return "গিফট কার্ডের মেয়াদ — Gift card expiring";
     case "store_suspended":
