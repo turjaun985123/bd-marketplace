@@ -12,7 +12,7 @@
 //! category it creates carries the `acat-b-` slug prefix;
 //! it deletes only its own nodes, at the end.
 //!
-//! Gated on `DATABASE_URL`: <redacted>
+//! Gated on `DATABASE_URL`: without it the test skips cleanly so a
 //! plain local `cargo test` (no database) still passes. CI provides
 //! a Postgres 16 service and sets `DATABASE_URL` for the rust job.
 
@@ -33,7 +33,7 @@ async fn call(
     method: Method,
     uri: &str,
     body: Option<Value>,
-token: <redacted>
+    token: Option<&str>,
 ) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(token) = token {

@@ -14,7 +14,7 @@
 //! category it creates carries the `acat-c-` slug prefix;
 //! it removes only its own nodes and products, at the end.
 //!
-//! Gated on `DATABASE_URL`: <redacted>
+//! Gated on `DATABASE_URL`: without it the test skips cleanly so a
 //! plain local `cargo test` (no database) still passes. CI provides
 //! a Postgres 16 service and sets `DATABASE_URL` for the rust job.
 
@@ -35,7 +35,7 @@ async fn call(
     method: Method,
     uri: &str,
     body: Option<Value>,
-token: <redacted>
+    token: Option<&str>,
 ) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(token) = token {
@@ -177,7 +177,7 @@ async fn create_store(app: &Router, token: &str, slug: &str) -> Value {
 /// POST one product with extra fields merged in; returns the view.
 async fn create_product(
     app: &Router,
-token: <redacted>
+    token: &str,
     store_id: &str,
     title: &str,
     extra: Value,
