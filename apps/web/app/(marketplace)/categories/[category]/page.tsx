@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import CategoryLanding from "@/components/CategoryLanding";
+import { jsonLdHtml } from "@/lib/jsonld";
 
 /**
  * A category landing page (Wave 53; taxonomy in Wave 56):
@@ -53,7 +54,7 @@ export default function CategoryLandingPage({
     <>
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(breadcrumbJsonLd) }}
+        dangerouslySetInnerHTML={{ __html: jsonLdHtml(breadcrumbJsonLd) }}
       />
       <p>
         <Link href="/categories">← সব ক্যাটাগরি — All categories</Link>

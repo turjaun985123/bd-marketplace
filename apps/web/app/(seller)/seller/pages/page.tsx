@@ -293,7 +293,28 @@ export default function SellerPagesPage() {
             <li key={page.id}>
               <strong>{page.title}</strong> — /{page.slug} · {page.status}
               {page.show_in_nav ? " · নেভিগেশনে আছে" : " · নেভিগেশনে নেই"}
+              {page.admin_hidden_at && (
+                <>
+                  {" "}
+                  ·{" "}
+                  <strong>
+                    প্ল্যাটফর্ম সরিয়ে নিয়েছে — Taken down by the platform
+                  </strong>
+                </>
+              )}
               <br />
+              {page.admin_hidden_at && (
+                <>
+                  <small>
+                    অপসারণের কারণ — Reason: {page.admin_hidden_reason}।
+                    প্ল্যাটফর্ম ফেরত না দেওয়া পর্যন্ত এই পেজটি ক্রেতারা
+                    দেখতে পাবেন না — আপনার অবস্থা অপরিবর্তিত আছে। (Buyers
+                    cannot see this page until the platform restores it;
+                    your status is unchanged.)
+                  </small>
+                  <br />
+                </>
+              )}
               <button
                 type="button"
                 disabled={busy || index === 0}

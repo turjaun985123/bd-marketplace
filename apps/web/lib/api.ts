@@ -9277,6 +9277,9 @@ export interface StorePage {
   status: ContentStatus;
   show_in_nav: boolean;
   position: number;
+  /** Platform takedown (admin content remake): set while an admin holds this page down, with the reason. */
+  admin_hidden_at: string | null;
+  admin_hidden_reason: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -9424,6 +9427,9 @@ export interface SellerPost {
   word_count: number;
   reading_minutes: number;
   view_count: number;
+  /** Platform takedown (admin content remake): set while an admin holds this post down, with the reason. */
+  admin_hidden_at: string | null;
+  admin_hidden_reason: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -9704,50 +9710,135 @@ export function listFollowedPosts(
   return call(`/v1/follows/posts${qs ? `?${qs}` : ""}`, { token });
 }
 
-/** One post in the admin content-moderation list (Wave 59). */
+/**
+ * A post's lifecycle in the admin content queue (admin
+ * content remake): the seller's status refined by the
+ * schedule and the platform takedown flag. `published`
+ * is deliberately NOT a post lifecycle — a published
+ * post is either `live` or `scheduled`.
+ */
+export type AdminPostLifecycle =
+  | "draft"
+  | "live"
+  | "scheduled"
+  | "archived"
+  | "taken_down";
+
+/** A page's lifecycle in the admin content queue (pages carry no schedule). */
+export type AdminPageLifecycle =
+  | "draft"
+  | "published"
+  | "archived"
+  | "taken_down";
+
+/** One post in the admin content-moderation list (Wave 59; rebuilt by the admin content remake). */
 export interface AdminContentPost {
   id: string;
   store_id: string;
   store_slug: string;
   store_name: string;
+  store_status: string;
   slug: string;
   title: string;
   status: ContentStatus;
+  lifecycle: AdminPostLifecycle;
   published_at: string | null;
+  tags: string[];
+  cover_image_url: string | null;
+  view_count: number;
+  admin_hidden_at: string | null;
+  admin_hidden_reason: string | null;
   created_at: string;
   updated_at: string;
 }
 
-/** One page in the admin content-moderation list (Wave 59). */
+/** One page in the admin content-moderation list (Wave 59; rebuilt by the admin content remake). */
 export interface AdminContentPage {
   id: string;
   store_id: string;
   store_slug: string;
   store_name: string;
+  store_status: string;
   slug: string;
   title: string;
   status: ContentStatus;
+  lifecycle: AdminPageLifecycle;
   show_in_nav: boolean;
   position: number;
+  admin_hidden_at: string | null;
+  admin_hidden_reason: string | null;
   created_at: string;
   updated_at: string;
 }
 
-export interface AdminContentList<T> {
-  items: T[];
+/** Whole-queue counts for the admin post list — never narrowed by filters. */
+export interface AdminPostSummary {
+  total: number;
+  draft: number;
+  live: number;
+  scheduled: number;
+  archived: number;
+  taken_down: number;
+}
+
+/** Whole-queue counts for the admin page list — never narrowed by filters. */
+export interface AdminPageSummary {
+  total: number;
+  draft: number;
+  published: number;
+  archived: number;
+  taken_down: number;
+}
+
+export interface AdminPostList {
+  items: AdminContentPost[];
   total: number;
   page: number;
   limit: number;
+  summary: AdminPostSummary;
+}
+
+export interface AdminPageList {
+  items: AdminContentPage[];
+  total: number;
+  page: number;
+  limit: number;
+  summary: AdminPageSummary;
+}
+
+/** The admin detail of one post: the list row plus body and audit history. */
+export interface AdminContentPostDetail extends AdminContentPost {
+  body: string;
+  excerpt: string;
+  custom_excerpt: string | null;
+  word_count: number;
+  reading_minutes: number;
+  audit_history: AdminAuditEntry[];
+}
+
+/** The admin detail of one page: the list row plus body and audit history. */
+export interface AdminContentPageDetail extends AdminContentPage {
+  body: string;
+  audit_history: AdminAuditEntry[];
 }
 
 /** GET /v1/admin/content/posts — every store's posts, for moderation. */
 export function listAdminContentPosts(
   token: string,
-  params?: { status?: ContentStatus; q?: string; page?: number; limit?: number }
-): Promise<AdminContentList<AdminContentPost>> {
+  params?: {
+    status?: AdminPostLifecycle;
+    store?: string;
+    q?: string;
+    sort?: string;
+    page?: number;
+    limit?: number;
+  }
+): Promise<AdminPostList> {
   const search = new URLSearchParams();
   if (params?.status) search.set("status", params.status);
+  if (params?.store) search.set("store", params.store);
   if (params?.q) search.set("q", params.q);
+  if (params?.sort) search.set("sort", params.sort);
   if (params?.page) search.set("page", String(params.page));
   if (params?.limit) search.set("limit", String(params.limit));
   const qs = search.toString();
@@ -9757,15 +9848,92 @@ export function listAdminContentPosts(
 /** GET /v1/admin/content/pages — every store's pages, for moderation. */
 export function listAdminContentPages(
   token: string,
-  params?: { status?: ContentStatus; q?: string; page?: number; limit?: number }
-): Promise<AdminContentList<AdminContentPage>> {
+  params?: {
+    status?: AdminPageLifecycle;
+    store?: string;
+    q?: string;
+    sort?: string;
+    page?: number;
+    limit?: number;
+  }
+): Promise<AdminPageList> {
   const search = new URLSearchParams();
   if (params?.status) search.set("status", params.status);
+  if (params?.store) search.set("store", params.store);
   if (params?.q) search.set("q", params.q);
+  if (params?.sort) search.set("sort", params.sort);
   if (params?.page) search.set("page", String(params.page));
   if (params?.limit) search.set("limit", String(params.limit));
   const qs = search.toString();
   return call(`/v1/admin/content/pages${qs ? `?${qs}` : ""}`, { token });
+}
+
+/** GET /v1/admin/content/posts/{id} — one post with body and audit history. */
+export function getAdminContentPost(
+  token: string,
+  postId: string
+): Promise<AdminContentPostDetail> {
+  return call(`/v1/admin/content/posts/${postId}`, { token });
+}
+
+/** GET /v1/admin/content/pages/{id} — one page with body and audit history. */
+export function getAdminContentPage(
+  token: string,
+  pageId: string
+): Promise<AdminContentPageDetail> {
+  return call(`/v1/admin/content/pages/${pageId}`, { token });
+}
+
+/** POST /v1/admin/content/posts/{id}/takedown — the platform hold; a reason is required. */
+export function takedownAdminPost(
+  token: string,
+  postId: string,
+  note: string
+): Promise<AdminContentPostDetail> {
+  return call(`/v1/admin/content/posts/${postId}/takedown`, {
+    method: "POST",
+    token,
+    body: { note },
+  });
+}
+
+/** POST /v1/admin/content/posts/{id}/restore — lift the hold; a note is required. */
+export function restoreAdminPost(
+  token: string,
+  postId: string,
+  note: string
+): Promise<AdminContentPostDetail> {
+  return call(`/v1/admin/content/posts/${postId}/restore`, {
+    method: "POST",
+    token,
+    body: { note },
+  });
+}
+
+/** POST /v1/admin/content/pages/{id}/takedown — the platform hold; a reason is required. */
+export function takedownAdminPage(
+  token: string,
+  pageId: string,
+  note: string
+): Promise<AdminContentPageDetail> {
+  return call(`/v1/admin/content/pages/${pageId}/takedown`, {
+    method: "POST",
+    token,
+    body: { note },
+  });
+}
+
+/** POST /v1/admin/content/pages/{id}/restore — lift the hold; a note is required. */
+export function restoreAdminPage(
+  token: string,
+  pageId: string,
+  note: string
+): Promise<AdminContentPageDetail> {
+  return call(`/v1/admin/content/pages/${pageId}/restore`, {
+    method: "POST",
+    token,
+    body: { note },
+  });
 }
 
 /** POST /v1/admin/content/posts/{id}/status — the audited moderation write. */

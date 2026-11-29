@@ -2379,6 +2379,11 @@ pub fn build_app(state: AppState) -> Router {
         // the cross-store page/post lists and the audited
         // status writes (the same state machine the
         // sellers use; see the store_content module).
+        // Admin content remake — the per-item detail
+        // (body + audit history) and the takedown/restore
+        // flag writes (migration 0083: the platform's
+        // hold on a page or post, orthogonal to the
+        // seller's status).
         .route(
             "/v1/admin/content/posts",
             get(store_content::list_admin_posts_handler),
@@ -2388,12 +2393,36 @@ pub fn build_app(state: AppState) -> Router {
             get(store_content::list_admin_pages_handler),
         )
         .route(
+            "/v1/admin/content/posts/:id",
+            get(store_content::get_admin_post_handler),
+        )
+        .route(
+            "/v1/admin/content/pages/:id",
+            get(store_content::get_admin_page_handler),
+        )
+        .route(
             "/v1/admin/content/posts/:id/status",
             post(store_content::set_admin_post_status_handler),
         )
         .route(
             "/v1/admin/content/pages/:id/status",
             post(store_content::set_admin_page_status_handler),
+        )
+        .route(
+            "/v1/admin/content/posts/:id/takedown",
+            post(store_content::takedown_admin_post_handler),
+        )
+        .route(
+            "/v1/admin/content/posts/:id/restore",
+            post(store_content::restore_admin_post_handler),
+        )
+        .route(
+            "/v1/admin/content/pages/:id/takedown",
+            post(store_content::takedown_admin_page_handler),
+        )
+        .route(
+            "/v1/admin/content/pages/:id/restore",
+            post(store_content::restore_admin_page_handler),
         )
         .route(
             "/v1/seller/media",

@@ -26,6 +26,7 @@ import {
   type BrowseState,
 } from "@/lib/browse";
 import { formatBdt } from "@/lib/format";
+import { jsonLdHtml } from "@/lib/jsonld";
 import { useAuth } from "@/hooks/useAuth";
 import { useCart } from "@/hooks/useCart";
 
@@ -335,7 +336,7 @@ function BrowseResultsInner({
       {jsonLd && (
         <script
           type="application/ld+json"
-          dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+          dangerouslySetInnerHTML={{ __html: jsonLdHtml(jsonLd) }}
         />
       )}
       <div className="browse-layout">

@@ -53,6 +53,10 @@ const ACTION_OPTIONS = [
   "category.import",
   "user.set_admin",
   "user.unset_admin",
+  "content.takedown",
+  "content.restore",
+  "content_post_status",
+  "content_page_status",
 ];
 
 /**

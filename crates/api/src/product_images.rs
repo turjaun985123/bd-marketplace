@@ -1431,10 +1431,13 @@ pub struct MediaReapReport {
 /// reaper, which lists EVERY object in the store, treated
 /// live banner images as orphans and deleted them on the
 /// next worker cycle while their rows still pointed at
-/// them), and branding objects whose store URL points at
+/// them), branding objects whose store URL points at
 /// this deployment's own media base (an S3 deployment's
 /// branding URLs name the endpoint — those bases are
-/// added too when they parse back to a `stores/` key).
+/// added too when they parse back to a `stores/` key),
+/// and blog-post covers named by `store_posts.
+/// cover_image_url` (added by the admin content remake:
+/// the same omission, repeated for Wave 59 covers).
 async fn known_media_keys(pool: &PgPool) -> Result<std::collections::HashSet<String>, ApiError> {
     let mut known = std::collections::HashSet::new();
     let images: Vec<(String, Option<i32>)> = sqlx::query_as(
@@ -1484,6 +1487,32 @@ async fn known_media_keys(pool: &PgPool) -> Result<std::collections::HashSet<Str
             if base.starts_with("stores/") {
                 known.extend(media::all_object_keys(base, None));
             }
+        }
+    }
+    // Admin content remake: blog-post covers (Wave 59)
+    // live in the same object space under
+    // `stores/<store>/posts/<post>/cover`, named only by
+    // the post row's `cover_image_url` — without this arm
+    // the reaper treated every uploaded cover as an
+    // orphan and deleted it on the next worker cycle
+    // while its post still pointed at it (the home-banner
+    // bug class, repeated). Hotlinked covers name another
+    // host entirely and simply never parse back to a key.
+    let covers: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT cover_image_url FROM store_posts")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| ApiError::internal("list post cover urls for reaper", e))?;
+    for cover_url in &covers {
+        let Some(url) = cover_url else { continue };
+        let Some(key) = url.strip_prefix(media::public_base()) else {
+            continue;
+        };
+        let Some(base) = key.strip_suffix("-orig") else {
+            continue;
+        };
+        if base.starts_with("stores/") {
+            known.extend(media::all_object_keys(base, None));
         }
     }
     Ok(known)

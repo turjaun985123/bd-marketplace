@@ -455,7 +455,29 @@ export default function SellerBlogPage() {
                   post.published_at &&
                   new Date(post.published_at).getTime() > Date.now() &&
                   " · সময়সূচিতে (scheduled)"}
+                {post.admin_hidden_at && (
+                  <>
+                    {" "}
+                    ·{" "}
+                    <strong>
+                      প্ল্যাটফর্ম সরিয়ে নিয়েছে — Taken down by the platform
+                    </strong>
+                  </>
+                )}
                 <br />
+                {post.admin_hidden_at && (
+                  <>
+                    <small>
+                      অপসারণের কারণ — Reason: {post.admin_hidden_reason}।
+                      প্ল্যাটফর্ম ফেরত না দেওয়া পর্যন্ত এই পোস্টটি ক্রেতারা
+                      দেখতে পাবেন না — আপনার অবস্থা ও প্রকাশের সময়
+                      অপরিবর্তিত আছে। (Buyers cannot see this post until
+                      the platform restores it; your status and publish
+                      moment are unchanged.)
+                    </small>
+                    <br />
+                  </>
+                )}
                 <small>
                   {formatDateTime(post.published_at)} · {post.view_count} বার
                   পড়া হয়েছে — {post.view_count} reads · আনুমানিক{" "}

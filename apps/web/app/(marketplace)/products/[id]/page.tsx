@@ -21,6 +21,7 @@ import VerificationBadge from "@/components/VerificationBadge";
 import WishlistButton from "@/components/WishlistButton";
 import { Badge, Countdown } from "@/components/ui";
 import { formatBdt } from "@/lib/format";
+import { jsonLdHtml } from "@/lib/jsonld";
 import {
   askQuestion,
   attachReviewImage,
@@ -420,7 +421,7 @@ export default function ProductDetailPage({
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{
-          __html: JSON.stringify({
+          __html: jsonLdHtml({
             "@context": "https://schema.org",
             "@type": "Product",
             name: product.title,
@@ -454,7 +455,7 @@ export default function ProductDetailPage({
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{
-          __html: JSON.stringify({
+          __html: jsonLdHtml({
             "@context": "https://schema.org",
             "@type": "BreadcrumbList",
             itemListElement: [

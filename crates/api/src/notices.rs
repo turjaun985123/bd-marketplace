@@ -69,6 +69,23 @@
 //!   funnel above (`store_new_product`) also enqueues
 //!   NOTHING for a taken-down product: followers must
 //!   not be pinged about a listing the platform removed.
+//! - `content_taken_down` / `content_restored` (admin
+//!   content remake) — `store_content::set_post_takedown`
+//!   and `store_content::set_page_takedown`, to the store
+//!   owner, inside the transition's own transaction. Both
+//!   kinds share the one funnel
+//!   ([`enqueue_content_status_notice`]); a taken-down
+//!   notice carries the admin's required reason, a
+//!   restored notice carries none. The wording says
+//!   TEMPORARY — a takedown deletes nothing and leaves
+//!   the seller's own status and publish stamp untouched.
+//!   The follower funnel below (`store_new_post`) also
+//!   enqueues NOTHING for a taken-down post: followers
+//!   must not be pinged about content the platform
+//!   removed. Before this remake NO admin content action
+//!   notified the seller at all — a takedown was visible
+//!   only as an unexplained status change in the
+//!   seller's own list.
 //! - `coupon_deactivated` / `coupon_reactivated` (admin
 //!   coupons remake) — `coupons::set_admin_coupon_active`,
 //!   to the store owner, inside the transition's own
@@ -413,11 +430,13 @@ pub async fn enqueue_store_new_post_notices(
         store_status: String,
         post_slug: String,
         post_title: String,
+        post_taken_down: bool,
     }
     let post: PostNoticeRow = sqlx::query_as(
         "SELECT p.store_id, s.name AS store_name, s.status AS store_status, \
          p.slug AS post_slug, \
-         p.title AS post_title \
+         p.title AS post_title, \
+         (p.admin_hidden_at IS NOT NULL) AS post_taken_down \
          FROM store_posts p JOIN stores s ON s.id = p.store_id \
          WHERE p.id = $1",
     )
@@ -430,6 +449,15 @@ pub async fn enqueue_store_new_post_notices(
     // publishes enqueue nothing — the same dark-store rule
     // as the new-product funnel above.
     if post.store_status != "active" {
+        return Ok(0);
+    }
+
+    // Admin content remake: a TAKEN-DOWN post's publishes
+    // enqueue nothing either — the platform flag mutes
+    // the fan-out exactly like the store flag does, so an
+    // admin or seller status move on hidden content can
+    // never announce it to followers.
+    if post.post_taken_down {
         return Ok(0);
     }
 
@@ -723,6 +751,61 @@ pub async fn enqueue_product_status_notice(
     notify::enqueue(&mut *conn, owner_user_id, &phone, kind, &payload)
         .await
         .map_err(|e| ApiError::internal("enqueue product-status notification", e))?;
+    Ok(())
+}
+
+/// Queue one content-status notice for a store's owner
+/// (admin content remake): the recipient is the seller
+/// at their ACCOUNT phone, exactly like the product
+/// funnel above — an admin taking down a store's page
+/// or blog post is an account-level event for that
+/// store. One funnel for both content kinds and both
+/// item kinds (`content_taken_down`, `content_restored`),
+/// called from the takedown/restore writes in
+/// `store_content` inside the transition's own
+/// transaction, so the notice commits or rolls back
+/// with the state change it announces.
+///
+/// The store name and the content title are
+/// caller-supplied PARAMETERS, never re-read from the
+/// database: the caller has just locked and written the
+/// row inside the same transaction, and the reason is
+/// copied into the payload at takedown time — a restore
+/// racing in later can never swap or empty the reason
+/// this notice carries (the store funnel's rule). The
+/// reason rides ONLY on the taken-down kind — restore
+/// takes a note too, but that note is an admin-to-admin
+/// record in the audit detail, not broadcast to the
+/// seller.
+pub async fn enqueue_content_status_notice(
+    conn: &mut PgConnection,
+    store_id: Uuid,
+    store_name: &str,
+    content_id: Uuid,
+    content_title: &str,
+    kind: &str,
+    note: Option<&str>,
+) -> Result<(), ApiError> {
+    let (owner_user_id, phone): (Uuid, String) = sqlx::query_as(
+        "SELECT s.owner_user_id, u.phone FROM stores s \
+         JOIN users u ON u.id = s.owner_user_id WHERE s.id = $1",
+    )
+    .bind(store_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| ApiError::internal("load content-status notice recipient", e))?;
+    let mut payload = json!({
+        "store_id": store_id.to_string(),
+        "store_name": store_name,
+        "content_id": content_id.to_string(),
+        "content_title": content_title,
+    });
+    if let Some(note) = note {
+        payload["note"] = serde_json::Value::String(note.to_string());
+    }
+    notify::enqueue(&mut *conn, owner_user_id, &phone, kind, &payload)
+        .await
+        .map_err(|e| ApiError::internal("enqueue content-status notification", e))?;
     Ok(())
 }
 

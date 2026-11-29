@@ -252,6 +252,10 @@ function kindLabel(kind: string): string {
       return "পণ্য সরানো হয়েছে — Product taken down";
     case "product_restored":
       return "পণ্য ফেরত দেওয়া হয়েছে — Product restored";
+    case "content_taken_down":
+      return "কনটেন্ট সরানো হয়েছে — Content taken down";
+    case "content_restored":
+      return "কনটেন্ট ফেরত দেওয়া হয়েছে — Content restored";
     case "coupon_deactivated":
       return "কুপন বন্ধ — Coupon deactivated";
     case "coupon_reactivated":

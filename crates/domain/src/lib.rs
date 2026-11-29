@@ -4638,6 +4638,47 @@ pub fn validate_product_restore_note(raw: &str) -> Result<String, &'static str> 
     Ok(trimmed.to_string())
 }
 
+/// Validate an admin's reason for taking a store page
+/// or blog post down (admin content remake). The
+/// products rule ([`validate_product_takedown_reason`])
+/// applied to seller content: the reason is REQUIRED —
+/// it is stored on the page/post row (migration 0083),
+/// written into the audit detail, shown to the seller
+/// on their own content lists, and quoted in the
+/// takedown notice. Blank is an error; the value is
+/// trimmed and may be at most
+/// [`MAX_TAKEDOWN_REASON_CHARS`] characters, counted in
+/// Unicode characters.
+pub fn validate_content_takedown_reason(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("অপসারণের কারণ আবশ্যক (a takedown reason is required)");
+    }
+    if trimmed.chars().count() > MAX_TAKEDOWN_REASON_CHARS {
+        return Err("অপসারণের কারণ সর্বোচ্চ ৫০০ অক্ষরের হতে হবে (takedown reason must be at most 500 characters)");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate an admin's note for restoring a taken-down
+/// store page or blog post (admin content remake). Like
+/// the product restore, a restore here is REQUIRED to
+/// carry a note: the note, stored in the restore audit
+/// detail alongside the original reason and the original
+/// taker, is the only place the disagreement is ever
+/// recorded once the content row is cleared. Same shape
+/// and cap as [`validate_content_takedown_reason`].
+pub fn validate_content_restore_note(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("ফেরত দেওয়ার নোট আবশ্যক (a restore note is required)");
+    }
+    if trimmed.chars().count() > MAX_TAKEDOWN_REASON_CHARS {
+        return Err("ফেরত দেওয়ার নোট সর্বোচ্চ ৫০০ অক্ষরের হতে হবে (restore note must be at most 500 characters)");
+    }
+    Ok(trimmed.to_string())
+}
+
 /// The `platform_settings` key for the KYC payout gate
 /// (Wave 21). When the row holds `on`, a store must hold at
 /// least the `basic` verification tier before it can request
@@ -4978,6 +5019,26 @@ pub const NOTIFICATION_PRODUCT_TAKEN_DOWN: &str = "product_taken_down";
 /// note itself does not ride along (it is recorded in
 /// the audit detail, not broadcast to the seller).
 pub const NOTIFICATION_PRODUCT_RESTORED: &str = "product_restored";
+/// Admin content remake: one store page or blog post was
+/// taken down by an admin (the platform-level removal
+/// flag, migration 0083). The body says TEMPORARY
+/// (সাময়িকভাবে) and carries the admin's reason via
+/// [`NotificationVars::note`] (truncated for SMS — the
+/// full reason stands on the seller's content lists). It
+/// must never imply the content was deleted: the row,
+/// its seller-chosen status and its publish stamp all
+/// survive, and an admin can restore it.
+pub const NOTIFICATION_CONTENT_TAKEN_DOWN: &str = "content_taken_down";
+/// Admin content remake: a taken-down page or post was
+/// restored by an admin — the platform removal is
+/// lifted. The body claims only the lift, never that the
+/// content is public: whether it is public again is the
+/// seller's own status and schedule (a post taken down
+/// while scheduled is restored to scheduled). The
+/// restore note itself does not ride along (it is
+/// recorded in the audit detail, not broadcast to the
+/// seller).
+pub const NOTIFICATION_CONTENT_RESTORED: &str = "content_restored";
 /// Admin coupons remake: one of a store's coupons was
 /// deactivated by an admin. The body carries the admin's
 /// reason via [`NotificationVars::note`] (truncated for
@@ -5110,6 +5171,14 @@ pub struct NotificationVars {
     /// the `store_new_post` template; empty for every
     /// other kind.
     pub post_title: String,
+    /// The taken-down content's title (admin content
+    /// remake) — a store page's or blog post's title,
+    /// read only by the `content_taken_down` /
+    /// `content_restored` templates; empty for every
+    /// other kind. One field for both kinds of content:
+    /// the templates speak of "কনটেন্ট" (content), never
+    /// of a page or a post specifically.
+    pub content_title: String,
     /// The gift card's last four characters (Wave 60) —
     /// read only by the `gift_card_expiring` template;
     /// empty for every other kind. Never more than the
@@ -5354,6 +5423,32 @@ pub fn render_body(kind: &str, vars: &NotificationVars) -> String {
             let product = vars.product_title.as_str();
             format!(
                 "BD Marketplace: আপনার স্টোর {store}-এর পণ্য '{product}'-এর উপর থেকে প্ল্যাটফর্মের অপসারণ তুলে নেওয়া হয়েছে।"
+            )
+        }
+        NOTIFICATION_CONTENT_TAKEN_DOWN => {
+            // The product takedown wording carried to
+            // content: TEMPORARY, the reason truncated
+            // with a pointer at the seller's content
+            // lists where the full reason stands on the
+            // row, and no claim of deletion — the row,
+            // the seller's status and the publish stamp
+            // all survive.
+            let title = vars.content_title.as_str();
+            let reason = if vars.note.is_empty() {
+                String::new()
+            } else {
+                let note: String = vars.note.chars().take(120).collect();
+                let ellipsis = if vars.note.chars().count() > 120 { "…" } else { "" };
+                format!(" কারণ: {note}{ellipsis}। বিস্তারিত আপনার স্টোরের পেজ ও ব্লগ তালিকায় দেখুন।")
+            };
+            format!(
+                "BD Marketplace: আপনার স্টোর {store}-এর কনটেন্ট '{title}' প্ল্যাটফর্ম থেকে সাময়িকভাবে সরিয়ে নেওয়া হয়েছে।{reason}"
+            )
+        }
+        NOTIFICATION_CONTENT_RESTORED => {
+            let title = vars.content_title.as_str();
+            format!(
+                "BD Marketplace: আপনার স্টোর {store}-এর কনটেন্ট '{title}'-এর উপর থেকে প্ল্যাটফর্মের অপসারণ তুলে নেওয়া হয়েছে।"
             )
         }
         NOTIFICATION_RETURN_UPDATE => match vars.status.as_str() {
@@ -6899,6 +6994,41 @@ pub fn validate_flash_list_sort(sort: Option<&str>) -> Result<FlashSort, &'stati
         Some("oldest") => Ok(FlashSort::Oldest),
         Some("ending_soon") => Ok(FlashSort::EndingSoon),
         Some(_) => Err("sort must be one of: window_start, newest, oldest, ending_soon"),
+    }
+}
+
+/// The admin content queue's sort orders (admin content
+/// remake). `RecentlyUpdated` is the pre-remake
+/// behaviour and the default. The API layer maps each
+/// variant to a fixed ORDER BY fragment — user input
+/// never reaches the SQL text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentSort {
+    RecentlyUpdated,
+    LeastRecentlyUpdated,
+    Newest,
+    Oldest,
+    TitleAsc,
+    TitleDesc,
+}
+
+/// Validate an admin content-list `sort` parameter
+/// (admin content remake): absent means
+/// [`ContentSort::RecentlyUpdated`]; an unknown value
+/// is an error naming the allowed set, in the style of
+/// [`validate_flash_list_sort`].
+pub fn validate_content_list_sort(sort: Option<&str>) -> Result<ContentSort, &'static str> {
+    match sort {
+        None | Some("recently_updated") => Ok(ContentSort::RecentlyUpdated),
+        Some("least_recently_updated") => Ok(ContentSort::LeastRecentlyUpdated),
+        Some("newest") => Ok(ContentSort::Newest),
+        Some("oldest") => Ok(ContentSort::Oldest),
+        Some("title_asc") => Ok(ContentSort::TitleAsc),
+        Some("title_desc") => Ok(ContentSort::TitleDesc),
+        Some(_) => Err(
+            "sort must be one of: recently_updated, least_recently_updated, \
+             newest, oldest, title_asc, title_desc",
+        ),
     }
 }
 
@@ -13961,6 +14091,57 @@ mod tests {
         assert!(validate_suspension_note("   ").is_err());
         assert!(validate_suspension_note(&"x".repeat(MAX_SUSPENSION_NOTE_CHARS)).is_ok());
         assert!(validate_suspension_note(&"x".repeat(MAX_SUSPENSION_NOTE_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn content_takedown_reason_and_restore_note_are_required_trimmed_and_capped() {
+        assert_eq!(
+            validate_content_takedown_reason("  বিভ্রান্তিকর দাবি  ").unwrap(),
+            "বিভ্রান্তিকর দাবি"
+        );
+        assert!(validate_content_takedown_reason("").is_err());
+        assert!(validate_content_takedown_reason("   ").is_err());
+        assert!(validate_content_takedown_reason(&"x".repeat(MAX_TAKEDOWN_REASON_CHARS)).is_ok());
+        assert!(
+            validate_content_takedown_reason(&"x".repeat(MAX_TAKEDOWN_REASON_CHARS + 1)).is_err()
+        );
+        assert_eq!(
+            validate_content_restore_note("  সংশোধন যাচাই হয়েছে  ").unwrap(),
+            "সংশোধন যাচাই হয়েছে"
+        );
+        assert!(validate_content_restore_note("").is_err());
+        assert!(validate_content_restore_note("   ").is_err());
+        assert!(validate_content_restore_note(&"x".repeat(MAX_TAKEDOWN_REASON_CHARS)).is_ok());
+        assert!(
+            validate_content_restore_note(&"x".repeat(MAX_TAKEDOWN_REASON_CHARS + 1)).is_err()
+        );
+    }
+
+    #[test]
+    fn content_admin_notice_bodies() {
+        let mut vars = NotificationVars {
+            store_name: "ঢাকা ফ্যাশন".to_string(),
+            content_title: "যত্নের গাইড".to_string(),
+            ..Default::default()
+        };
+        vars.note = "বিভ্রান্তিকর দাবি".to_string();
+        let body = render_body(NOTIFICATION_CONTENT_TAKEN_DOWN, &vars);
+        assert!(body.contains("সাময়িকভাবে সরিয়ে নেওয়া হয়েছে"), "body: {body}");
+        assert!(body.contains("বিভ্রান্তিকর দাবি"), "body: {body}");
+        assert!(body.contains("যত্নের গাইড"), "body: {body}");
+        let body = render_body(NOTIFICATION_CONTENT_RESTORED, &vars);
+        assert!(body.contains("অপসারণ তুলে নেওয়া হয়েছে"), "body: {body}");
+        assert!(body.contains("যত্নের গাইড"), "body: {body}");
+    }
+
+    #[test]
+    fn content_list_sort_validation() {
+        assert_eq!(validate_content_list_sort(None).unwrap(), ContentSort::RecentlyUpdated);
+        assert_eq!(
+            validate_content_list_sort(Some("title_asc")).unwrap(),
+            ContentSort::TitleAsc
+        );
+        assert!(validate_content_list_sort(Some("random")).is_err());
     }
 
     #[test]

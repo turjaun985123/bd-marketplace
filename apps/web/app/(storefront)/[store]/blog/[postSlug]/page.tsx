@@ -6,6 +6,7 @@ import PostBody from "@/components/PostBody";
 import PostCard from "@/components/PostCard";
 import StoreShopHeader from "@/components/StoreShopHeader";
 import { formatDateTime } from "@/lib/format";
+import { jsonLdHtml } from "@/lib/jsonld";
 import {
   getStorePost,
   recordStorePostView,
@@ -70,7 +71,7 @@ export default function StoreBlogPostPage({
           <script
             type="application/ld+json"
             dangerouslySetInnerHTML={{
-              __html: JSON.stringify({
+              __html: jsonLdHtml({
                 "@context": "https://schema.org",
                 "@type": "BlogPosting",
                 headline: post.title,

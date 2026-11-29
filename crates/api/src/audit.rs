@@ -173,6 +173,24 @@
 //!   write with no audit row (audit finding HI-81). The
 //!   detail carries the flag's new value only — never the
 //!   target's phone.
+//! - `content.takedown` — targets `store_post` /
+//!   `store_page`, detail `{reason, store_id,
+//!   previous_status, kind}` (admin content remake: the
+//!   reason is REQUIRED and is copied here contractually,
+//!   because restore clears it from the content row —
+//!   this detail is the surviving record), `content.restore`
+//!   — detail `{note, previous_reason, previous_hidden_by,
+//!   kind}` (the restore note is required too, and the
+//!   outgoing takedown's reason and actor are preserved
+//!   alongside it). The Wave 59 status writes predate the
+//!   dotted family convention and keep their original
+//!   action strings — `content_post_status` (target
+//!   `store_post`) and `content_page_status` (target
+//!   `store_page`), both with detail `{from, to,
+//!   store_id}`; they are documented here so the
+//!   vocabulary still lives in exactly one place, and
+//!   they are NOT renamed: the string is pinned by the
+//!   Wave 59 tests and by every row already written.
 //!
 //! What is NEVER logged: secrets of any kind (passwords do not
 //! exist here, but JWT secrets, gateway credentials, OTP codes

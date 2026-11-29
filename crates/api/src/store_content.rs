@@ -37,6 +37,24 @@
 //!   arrived (domain [`content_is_live`]). Anything else
 //!   is the uniform 404 — drafts and scheduled posts are
 //!   indistinguishable from missing ones.
+//! - Platform takedown (admin content remake, migration
+//!   0083): an admin may additionally take a page or
+//!   post down — a FLAG (`admin_hidden_at` + reason +
+//!   actor) orthogonal to the seller-owned status, the
+//!   migration 0078 products model. A taken-down item
+//!   joins the uniform 404 on EVERY public read (nav,
+//!   page, blog list and detail, prev/next, related,
+//!   discovery, followed, the Atom feed, the view
+//!   beacon, the live-post count) while the seller keeps
+//!   seeing it in their own surfaces, marked with the
+//!   reason. Restore clears the flag and returns the
+//!   item to exactly its seller-chosen state — status
+//!   and publish stamp untouched — and no seller write
+//!   can clear the flag. The Wave 59 admin status writes
+//!   remain as lifecycle edits (they move the seller's
+//!   own state machine and are audited as such); the
+//!   takedown is the platform's hold, and the two lanes
+//!   are deliberately distinct.
 //! - Bodies are PLAIN TEXT end to end: stored verbatim
 //!   (edge-trimmed), rendered by the web app as
 //!   paragraphs. No HTML is stored, honoured or emitted
@@ -84,7 +102,14 @@ use crate::{ApiError, AppState};
 /// on every surface (the seller's list and editor, the
 /// public page read). A page has no audience-dependent
 /// fields — the public read simply refuses unpublished
-/// rows — so one view serves both.
+/// rows — so one view serves both. The platform
+/// takedown flag rides along (admin content remake,
+/// migration 0083): on public reads it is always null
+/// (a taken-down page 404s instead of being served),
+/// and on the seller's own surfaces it tells the seller
+/// the page is platform-hidden, with the reason. The
+/// acting admin is NOT carried here — admin identity
+/// lives in the audit log only (the products rule).
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct StorePage {
     pub id: Uuid,
@@ -95,6 +120,8 @@ pub struct StorePage {
     pub status: String,
     pub show_in_nav: bool,
     pub position: i32,
+    pub admin_hidden_at: Option<DateTime<Utc>>,
+    pub admin_hidden_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -137,6 +164,8 @@ struct PostRow {
     status: String,
     published_at: Option<DateTime<Utc>>,
     word_count: i32,
+    admin_hidden_at: Option<DateTime<Utc>>,
+    admin_hidden_reason: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -175,6 +204,14 @@ pub struct SellerPost {
     pub word_count: i32,
     pub reading_minutes: i64,
     pub view_count: i64,
+    /// The platform takedown flag (admin content
+    /// remake): set while an admin has taken this post
+    /// down, with the reason the seller is owed. Null
+    /// while the post stands. The acting admin is NOT
+    /// carried here — admin identity lives in the audit
+    /// log only (the products rule).
+    pub admin_hidden_at: Option<DateTime<Utc>>,
+    pub admin_hidden_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -195,6 +232,8 @@ impl From<&PostRow> for SellerPost {
             word_count: row.word_count,
             reading_minutes: row.reading_minutes(),
             view_count: 0,
+            admin_hidden_at: row.admin_hidden_at,
+            admin_hidden_reason: row.admin_hidden_reason.clone(),
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -297,9 +336,10 @@ pub struct PostStats {
 }
 
 const PAGE_COLUMNS: &str = "id, store_id, slug, title, body, status, show_in_nav, \
-    position, created_at, updated_at";
+    position, admin_hidden_at, admin_hidden_reason, created_at, updated_at";
 const POST_COLUMNS: &str = "id, store_id, slug, title, body, excerpt, tags, \
-    cover_image_url, status, published_at, word_count, created_at, updated_at";
+    cover_image_url, status, published_at, word_count, admin_hidden_at, \
+    admin_hidden_reason, created_at, updated_at";
 
 /// Is this database error a unique-violation (SQLSTATE
 /// 23505)? The (store, slug) uniqueness surfaces as one;
@@ -312,12 +352,18 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
 }
 
 /// The one live-post WHERE fragment every public post
-/// read shares: published, stamped, and the stamp
-/// arrived. Kept beside the domain's `content_is_live`
-/// (the same rule in SQL) so the two can be compared at
-/// a glance.
+/// read shares: published, stamped, the stamp arrived,
+/// and NOT platform-taken-down (admin content remake —
+/// the migration 0083 flag is a further AND on the
+/// Wave 59 liveness rule, never a replacement for it).
+/// Kept beside the domain's `content_is_live` (the same
+/// rule in SQL) so the two can be compared at a glance.
+/// In the aliased queries the fragment rides as
+/// `p.{LIVE_POST_WHERE}`: only the first predicate takes
+/// the alias, the rest stay unqualified — unambiguous
+/// because `stores` carries none of these columns.
 const LIVE_POST_WHERE: &str = "status = 'published' AND published_at IS NOT NULL \
-    AND published_at <= now()";
+    AND published_at <= now() AND admin_hidden_at IS NULL";
 
 /// Resolve the store a seller content request acts on:
 /// the branding rule (Wave 34 `manage_marketing`),
@@ -1189,22 +1235,39 @@ pub async fn seller_post_stats(pool: &PgPool, store: &Store) -> Result<PostStats
 }
 
 // ---------------------------------------------------------------------------
-// Admin moderation + data export (Wave 59)
+// Admin moderation + data export (Wave 59; lists, detail
+// and the takedown flag rebuilt by the admin content
+// remake)
 // ---------------------------------------------------------------------------
 
 /// One post in the platform admin's content list: the
 /// post's identity and state plus the store it belongs
-/// to (moderation works across stores).
+/// to (moderation works across stores). Since the admin
+/// content remake the row also carries the store's own
+/// status (a suspended store's content is dark — the
+/// queue must say so), the derived lifecycle (a
+/// scheduled post must not masquerade as live), the
+/// platform takedown flag with its reason, and the
+/// post's reach (tags + aggregate view count) —
+/// moderation judges content, and judging needs the
+/// content's context, not just its title.
 #[derive(Debug, Serialize, FromRow)]
 pub struct AdminPostRow {
     pub id: Uuid,
     pub store_id: Uuid,
     pub store_slug: String,
     pub store_name: String,
+    pub store_status: String,
     pub slug: String,
     pub title: String,
     pub status: String,
+    pub lifecycle: String,
     pub published_at: Option<DateTime<Utc>>,
+    pub tags: Vec<String>,
+    pub cover_image_url: Option<String>,
+    pub view_count: i64,
+    pub admin_hidden_at: Option<DateTime<Utc>>,
+    pub admin_hidden_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1216,90 +1279,277 @@ pub struct AdminPageRow {
     pub store_id: Uuid,
     pub store_slug: String,
     pub store_name: String,
+    pub store_status: String,
     pub slug: String,
     pub title: String,
     pub status: String,
+    pub lifecycle: String,
     pub show_in_nav: bool,
     pub position: i32,
+    pub admin_hidden_at: Option<DateTime<Utc>>,
+    pub admin_hidden_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
-/// The admin content list envelope (either kind).
+/// The whole-queue summary of the admin post list
+/// (admin content remake): counts over EVERY store's
+/// posts, never narrowed by the caller's filters, so
+/// the queue's chips can double as its filter controls
+/// and still say how much work waits in each state.
+/// The lifecycle buckets partition the queue exactly:
+/// draft + live + scheduled + archived + taken_down =
+/// total. Computed in SQL from the same derivation the
+/// rows carry (the [`POST_LIFECYCLE_SQL`] twin rule).
+#[derive(Debug, Serialize, FromRow)]
+pub struct AdminPostSummary {
+    pub total: i64,
+    pub draft: i64,
+    pub live: i64,
+    pub scheduled: i64,
+    pub archived: i64,
+    pub taken_down: i64,
+}
+
+/// The whole-queue summary of the admin page list:
+/// pages have no schedule, so the buckets are draft +
+/// published + archived + taken_down = total.
+#[derive(Debug, Serialize, FromRow)]
+pub struct AdminPageSummary {
+    pub total: i64,
+    pub draft: i64,
+    pub published: i64,
+    pub archived: i64,
+    pub taken_down: i64,
+}
+
+/// The admin post list envelope (admin content remake).
 #[derive(Debug, Serialize)]
-pub struct AdminContentList<T> {
-    pub items: Vec<T>,
+pub struct AdminPostList {
+    pub items: Vec<AdminPostRow>,
     pub total: i64,
     pub page: i64,
     pub limit: i64,
+    pub summary: AdminPostSummary,
 }
 
+/// The admin page list envelope (admin content remake).
+#[derive(Debug, Serialize)]
+pub struct AdminPageList {
+    pub items: Vec<AdminPageRow>,
+    pub total: i64,
+    pub page: i64,
+    pub limit: i64,
+    pub summary: AdminPageSummary,
+}
+
+/// The admin detail of one post (admin content
+/// remake): the list row plus the body the moderator
+/// is judging (rendered as TEXT by every consumer —
+/// bodies are plain text end to end), the excerpts, and
+/// the item's audit history.
+#[derive(Debug, Serialize)]
+pub struct AdminPostDetail {
+    #[serde(flatten)]
+    pub post: AdminPostRow,
+    pub body: String,
+    pub excerpt: String,
+    pub custom_excerpt: Option<String>,
+    pub word_count: i32,
+    pub reading_minutes: i64,
+    pub audit_history: Vec<crate::audit::AdminAuditEntry>,
+}
+
+/// The admin detail of one page (admin content remake).
+#[derive(Debug, Serialize)]
+pub struct AdminPageDetail {
+    #[serde(flatten)]
+    pub page: AdminPageRow,
+    pub body: String,
+    pub audit_history: Vec<crate::audit::AdminAuditEntry>,
+}
+
+/// A post's lifecycle as the moderation queue names it:
+/// the seller's status, refined by the schedule and the
+/// platform flag. Taken down outranks everything (a
+/// hidden scheduled post is work for the platform, not
+/// a future publication); a published post whose moment
+/// is still ahead is `scheduled`; a published, due,
+/// standing post is `live`. This CASE is the SQL twin
+/// of the derivation the summary counts and the status
+/// filter share — one rule, three readers.
+const POST_LIFECYCLE_SQL: &str = "CASE \
+    WHEN p.admin_hidden_at IS NOT NULL THEN 'taken_down' \
+    WHEN p.status = 'published' AND p.published_at IS NOT NULL \
+         AND p.published_at > now() THEN 'scheduled' \
+    WHEN p.status = 'published' THEN 'live' \
+    ELSE p.status END";
+
+/// A page's lifecycle: pages carry no schedule, so it
+/// is the status, refined only by the platform flag.
+const PAGE_LIFECYCLE_SQL: &str = "CASE \
+    WHEN p.admin_hidden_at IS NOT NULL THEN 'taken_down' \
+    ELSE p.status END";
+
 const ADMIN_POST_COLUMNS: &str = "p.id, p.store_id, s.slug AS store_slug, \
-    s.name AS store_name, p.slug, p.title, p.status, p.published_at, \
-    p.created_at, p.updated_at";
+    s.name AS store_name, s.status AS store_status, p.slug, p.title, p.status, \
+    p.published_at, p.tags, p.cover_image_url, \
+    (SELECT COUNT(*) FROM store_post_events e WHERE e.post_id = p.id)::bigint \
+        AS view_count, \
+    p.admin_hidden_at, p.admin_hidden_reason, p.created_at, p.updated_at";
 
 const ADMIN_PAGE_COLUMNS: &str = "p.id, p.store_id, s.slug AS store_slug, \
-    s.name AS store_name, p.slug, p.title, p.status, p.show_in_nav, \
-    p.position, p.created_at, p.updated_at";
+    s.name AS store_name, s.status AS store_status, p.slug, p.title, p.status, \
+    p.show_in_nav, p.position, p.admin_hidden_at, p.admin_hidden_reason, \
+    p.created_at, p.updated_at";
 
-/// Validate an optional admin status filter: absent is
-/// "all", a present one must be a real content status.
-fn admin_status_filter(raw: Option<&str>) -> Result<Option<String>, ApiError> {
-    match raw.map(str::trim).filter(|value| !value.is_empty()) {
-        None => Ok(None),
-        Some(value) if is_valid_content_status(value) => Ok(Some(value.to_string())),
-        Some(_) => Err(ApiError::bad_request(
-            "অবস্থাটি draft, published বা archived হতে হবে — the status \
-             filter must be draft, published or archived",
-        )),
+/// The validated admin content filters (admin content
+/// remake): the status filter runs over the DERIVED
+/// lifecycle (posts: draft/live/scheduled/archived/
+/// taken_down; pages: draft/published/archived/
+/// taken_down), the store filter is a store slug
+/// resolved against the joined store row, and the
+/// search text is bound as an escaped LIKE pattern —
+/// `%` and `_` in it match literally, never as
+/// wildcards (the pre-remake query interpolated the raw
+/// text into the pattern, so `q=%` counted the whole
+/// queue). Unknown values are 400s, never silently
+/// ignored.
+pub struct AdminContentFilters {
+    pub lifecycle: Option<String>,
+    pub store_slug: Option<String>,
+    pub pattern: Option<String>,
+    pub sort: domain::ContentSort,
+}
+
+/// Validate the admin content list filters for one
+/// kind: `posts` accepts the `scheduled`/`live`
+/// lifecycles, `pages` accepts `published` instead (a
+/// page cannot be scheduled — asking for its schedule
+/// is a 400, not an empty list).
+fn admin_content_filters(
+    kind: &str,
+    status: Option<&str>,
+    store: Option<&str>,
+    q: Option<&str>,
+    sort: Option<&str>,
+) -> Result<AdminContentFilters, ApiError> {
+    let lifecycle = match status.map(str::trim).filter(|value| !value.is_empty()) {
+        None => None,
+        Some(value) => {
+            let allowed: &[&str] = if kind == "post" {
+                &["draft", "live", "scheduled", "archived", "taken_down"]
+            } else {
+                &["draft", "published", "archived", "taken_down"]
+            };
+            if allowed.contains(&value) {
+                Some(value.to_string())
+            } else {
+                return Err(ApiError::bad_request(format!(
+                    "অবস্থার ফিল্টারটি সঠিক নয় — the status filter \
+                     must be one of: {}",
+                    allowed.join(", ")
+                )));
+            }
+        }
+    };
+    let store_slug = store
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let pattern = q
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(domain::search_like_pattern);
+    let sort = domain::validate_content_list_sort(sort).map_err(ApiError::bad_request)?;
+    Ok(AdminContentFilters {
+        lifecycle,
+        store_slug,
+        pattern,
+        sort,
+    })
+}
+
+/// The ORDER BY fragment for one validated sort: fixed
+/// text per variant (user input never reaches the SQL),
+/// every variant ending in the id tiebreaker in the
+/// primary direction so paging is deterministic.
+fn content_order_by(sort: domain::ContentSort) -> &'static str {
+    match sort {
+        domain::ContentSort::RecentlyUpdated => "p.updated_at DESC, p.id DESC",
+        domain::ContentSort::LeastRecentlyUpdated => "p.updated_at ASC, p.id ASC",
+        domain::ContentSort::Newest => "p.created_at DESC, p.id DESC",
+        domain::ContentSort::Oldest => "p.created_at ASC, p.id ASC",
+        domain::ContentSort::TitleAsc => "p.title ASC, p.id ASC",
+        domain::ContentSort::TitleDesc => "p.title DESC, p.id DESC",
     }
 }
 
-/// Every store's posts for the moderation queue,
-/// newest activity first, with an optional status
-/// filter and a title/slug/store search.
+/// Every store's posts for the moderation queue, with
+/// the lifecycle/store/search filters and the
+/// whole-queue summary.
 pub async fn list_admin_posts(
     pool: &PgPool,
     status: Option<&str>,
+    store: Option<&str>,
     q: Option<&str>,
+    sort: Option<&str>,
     page: Option<i64>,
     limit: Option<i64>,
-) -> Result<AdminContentList<AdminPostRow>, ApiError> {
-    let status = admin_status_filter(status)?;
-    let needle = q.map(str::trim).filter(|value| !value.is_empty());
+) -> Result<AdminPostList, ApiError> {
+    let filters = admin_content_filters("post", status, store, q, sort)?;
     let (page, limit) = crate::products::clamp_pagination(page, limit);
     let offset = (page - 1) * limit;
-    let total: i64 = sqlx::query_scalar(
+    let total: i64 = sqlx::query_scalar(&format!(
         "SELECT COUNT(*) FROM store_posts p JOIN stores s ON s.id = p.store_id \
-         WHERE ($1::text IS NULL OR p.status = $1) \
-         AND ($2::text IS NULL OR p.title ILIKE '%' || $2 || '%' \
-              OR p.slug ILIKE '%' || $2 || '%' OR s.name ILIKE '%' || $2 || '%')",
-    )
-    .bind(&status)
-    .bind(needle)
+         WHERE ($1::text IS NULL OR ({POST_LIFECYCLE_SQL}) = $1) \
+         AND ($2::text IS NULL OR s.slug = $2) \
+         AND ($3::text IS NULL OR p.title ILIKE $3 ESCAPE '\\' \
+              OR p.slug ILIKE $3 ESCAPE '\\' OR s.name ILIKE $3 ESCAPE '\\')"
+    ))
+    .bind(&filters.lifecycle)
+    .bind(&filters.store_slug)
+    .bind(&filters.pattern)
     .fetch_one(pool)
     .await
     .map_err(|e| ApiError::internal("count admin posts", e))?;
     let items: Vec<AdminPostRow> = sqlx::query_as(&format!(
-        "SELECT {ADMIN_POST_COLUMNS} FROM store_posts p \
+        "SELECT {ADMIN_POST_COLUMNS}, ({POST_LIFECYCLE_SQL}) AS lifecycle \
+         FROM store_posts p \
          JOIN stores s ON s.id = p.store_id \
-         WHERE ($1::text IS NULL OR p.status = $1) \
-         AND ($2::text IS NULL OR p.title ILIKE '%' || $2 || '%' \
-              OR p.slug ILIKE '%' || $2 || '%' OR s.name ILIKE '%' || $2 || '%') \
-         ORDER BY p.updated_at DESC, p.id ASC LIMIT $3 OFFSET $4"
+         WHERE ($1::text IS NULL OR ({POST_LIFECYCLE_SQL}) = $1) \
+         AND ($2::text IS NULL OR s.slug = $2) \
+         AND ($3::text IS NULL OR p.title ILIKE $3 ESCAPE '\\' \
+              OR p.slug ILIKE $3 ESCAPE '\\' OR s.name ILIKE $3 ESCAPE '\\') \
+         ORDER BY {} LIMIT $4 OFFSET $5",
+        content_order_by(filters.sort)
     ))
-    .bind(&status)
-    .bind(needle)
+    .bind(&filters.lifecycle)
+    .bind(&filters.store_slug)
+    .bind(&filters.pattern)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("list admin posts", e))?;
-    Ok(AdminContentList {
+    let summary: AdminPostSummary = sqlx::query_as(&format!(
+        "SELECT COUNT(*)::bigint AS total, \
+         COUNT(*) FILTER (WHERE ({POST_LIFECYCLE_SQL}) = 'draft')::bigint AS draft, \
+         COUNT(*) FILTER (WHERE ({POST_LIFECYCLE_SQL}) = 'live')::bigint AS live, \
+         COUNT(*) FILTER (WHERE ({POST_LIFECYCLE_SQL}) = 'scheduled')::bigint AS scheduled, \
+         COUNT(*) FILTER (WHERE ({POST_LIFECYCLE_SQL}) = 'archived')::bigint AS archived, \
+         COUNT(*) FILTER (WHERE ({POST_LIFECYCLE_SQL}) = 'taken_down')::bigint AS taken_down \
+         FROM store_posts p"
+    ))
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("summarise admin posts", e))?;
+    Ok(AdminPostList {
         items,
         total,
         page,
         limit,
+        summary,
     })
 }
 
@@ -1307,52 +1557,72 @@ pub async fn list_admin_posts(
 pub async fn list_admin_pages(
     pool: &PgPool,
     status: Option<&str>,
+    store: Option<&str>,
     q: Option<&str>,
+    sort: Option<&str>,
     page: Option<i64>,
     limit: Option<i64>,
-) -> Result<AdminContentList<AdminPageRow>, ApiError> {
-    let status = admin_status_filter(status)?;
-    let needle = q.map(str::trim).filter(|value| !value.is_empty());
+) -> Result<AdminPageList, ApiError> {
+    let filters = admin_content_filters("page", status, store, q, sort)?;
     let (page, limit) = crate::products::clamp_pagination(page, limit);
     let offset = (page - 1) * limit;
-    let total: i64 = sqlx::query_scalar(
+    let total: i64 = sqlx::query_scalar(&format!(
         "SELECT COUNT(*) FROM store_pages p JOIN stores s ON s.id = p.store_id \
-         WHERE ($1::text IS NULL OR p.status = $1) \
-         AND ($2::text IS NULL OR p.title ILIKE '%' || $2 || '%' \
-              OR p.slug ILIKE '%' || $2 || '%' OR s.name ILIKE '%' || $2 || '%')",
-    )
-    .bind(&status)
-    .bind(needle)
+         WHERE ($1::text IS NULL OR ({PAGE_LIFECYCLE_SQL}) = $1) \
+         AND ($2::text IS NULL OR s.slug = $2) \
+         AND ($3::text IS NULL OR p.title ILIKE $3 ESCAPE '\\' \
+              OR p.slug ILIKE $3 ESCAPE '\\' OR s.name ILIKE $3 ESCAPE '\\')"
+    ))
+    .bind(&filters.lifecycle)
+    .bind(&filters.store_slug)
+    .bind(&filters.pattern)
     .fetch_one(pool)
     .await
     .map_err(|e| ApiError::internal("count admin pages", e))?;
     let items: Vec<AdminPageRow> = sqlx::query_as(&format!(
-        "SELECT {ADMIN_PAGE_COLUMNS} FROM store_pages p \
+        "SELECT {ADMIN_PAGE_COLUMNS}, ({PAGE_LIFECYCLE_SQL}) AS lifecycle \
+         FROM store_pages p \
          JOIN stores s ON s.id = p.store_id \
-         WHERE ($1::text IS NULL OR p.status = $1) \
-         AND ($2::text IS NULL OR p.title ILIKE '%' || $2 || '%' \
-              OR p.slug ILIKE '%' || $2 || '%' OR s.name ILIKE '%' || $2 || '%') \
-         ORDER BY p.updated_at DESC, p.id ASC LIMIT $3 OFFSET $4"
+         WHERE ($1::text IS NULL OR ({PAGE_LIFECYCLE_SQL}) = $1) \
+         AND ($2::text IS NULL OR s.slug = $2) \
+         AND ($3::text IS NULL OR p.title ILIKE $3 ESCAPE '\\' \
+              OR p.slug ILIKE $3 ESCAPE '\\' OR s.name ILIKE $3 ESCAPE '\\') \
+         ORDER BY {} LIMIT $4 OFFSET $5",
+        content_order_by(filters.sort)
     ))
-    .bind(&status)
-    .bind(needle)
+    .bind(&filters.lifecycle)
+    .bind(&filters.store_slug)
+    .bind(&filters.pattern)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("list admin pages", e))?;
-    Ok(AdminContentList {
+    let summary: AdminPageSummary = sqlx::query_as(&format!(
+        "SELECT COUNT(*)::bigint AS total, \
+         COUNT(*) FILTER (WHERE ({PAGE_LIFECYCLE_SQL}) = 'draft')::bigint AS draft, \
+         COUNT(*) FILTER (WHERE ({PAGE_LIFECYCLE_SQL}) = 'published')::bigint AS published, \
+         COUNT(*) FILTER (WHERE ({PAGE_LIFECYCLE_SQL}) = 'archived')::bigint AS archived, \
+         COUNT(*) FILTER (WHERE ({PAGE_LIFECYCLE_SQL}) = 'taken_down')::bigint AS taken_down \
+         FROM store_pages p"
+    ))
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("summarise admin pages", e))?;
+    Ok(AdminPageList {
         items,
         total,
         page,
         limit,
+        summary,
     })
 }
 
 /// Load one post's admin row by id (any store).
 async fn load_admin_post(pool: &PgPool, post_id: Uuid) -> Result<AdminPostRow, ApiError> {
     sqlx::query_as(&format!(
-        "SELECT {ADMIN_POST_COLUMNS} FROM store_posts p \
+        "SELECT {ADMIN_POST_COLUMNS}, ({POST_LIFECYCLE_SQL}) AS lifecycle \
+         FROM store_posts p \
          JOIN stores s ON s.id = p.store_id WHERE p.id = $1"
     ))
     .bind(post_id)
@@ -1365,7 +1635,8 @@ async fn load_admin_post(pool: &PgPool, post_id: Uuid) -> Result<AdminPostRow, A
 /// Load one page's admin row by id (any store).
 async fn load_admin_page(pool: &PgPool, page_id: Uuid) -> Result<AdminPageRow, ApiError> {
     sqlx::query_as(&format!(
-        "SELECT {ADMIN_PAGE_COLUMNS} FROM store_pages p \
+        "SELECT {ADMIN_PAGE_COLUMNS}, ({PAGE_LIFECYCLE_SQL}) AS lifecycle \
+         FROM store_pages p \
          JOIN stores s ON s.id = p.store_id WHERE p.id = $1"
     ))
     .bind(page_id)
@@ -1532,6 +1803,353 @@ pub async fn set_admin_page_status(
     load_admin_page(pool, page_id).await
 }
 
+/// The admin detail of one post (admin content
+/// remake): the queue row, the full body (plain text —
+/// the moderator reads what they are judging), and the
+/// audit history of THIS post.
+pub async fn get_admin_post(pool: &PgPool, post_id: Uuid) -> Result<AdminPostDetail, ApiError> {
+    let row = load_admin_post(pool, post_id).await?;
+    let full: PostRow = sqlx::query_as(&format!(
+        "SELECT {POST_COLUMNS} FROM store_posts WHERE id = $1"
+    ))
+    .bind(post_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("load admin post body", e))?;
+    let excerpt = full.effective_excerpt();
+    let reading_minutes = full.reading_minutes();
+    let audit_history =
+        crate::audit::list_audit_for_target(pool, "store_post", &post_id.to_string(), 20).await?;
+    Ok(AdminPostDetail {
+        post: row,
+        body: full.body.clone(),
+        excerpt,
+        custom_excerpt: full.excerpt.clone(),
+        word_count: full.word_count,
+        reading_minutes,
+        audit_history,
+    })
+}
+
+/// The admin detail of one page (admin content remake).
+pub async fn get_admin_page(pool: &PgPool, page_id: Uuid) -> Result<AdminPageDetail, ApiError> {
+    let row = load_admin_page(pool, page_id).await?;
+    let full: StorePage = sqlx::query_as(&format!(
+        "SELECT {PAGE_COLUMNS} FROM store_pages WHERE id = $1"
+    ))
+    .bind(page_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("load admin page body", e))?;
+    let audit_history =
+        crate::audit::list_audit_for_target(pool, "store_page", &page_id.to_string(), 20).await?;
+    Ok(AdminPageDetail {
+        page: row,
+        body: full.body.clone(),
+        audit_history,
+    })
+}
+
+/// One content row locked for a takedown transition:
+/// the snapshot the no-op check, the audit detail and
+/// the notice all read — taken BEFORE the write, under
+/// the row lock, so a restore can copy the outgoing
+/// reason and hider into its audit detail before the
+/// row is cleared (the products rule).
+#[derive(Debug, FromRow)]
+struct LockedContent {
+    title: String,
+    status: String,
+    admin_hidden_at: Option<DateTime<Utc>>,
+    admin_hidden_reason: Option<String>,
+    admin_hidden_by_user_id: Option<Uuid>,
+}
+
+/// The Bangla label of a content status, for the
+/// restore-refusal message (the products
+/// `product_status_label_bn` pattern).
+fn content_status_label_bn(status: &str) -> &'static str {
+    match status {
+        domain::CONTENT_STATUS_DRAFT => "খসড়া",
+        domain::CONTENT_STATUS_PUBLISHED => "প্রকাশিত",
+        domain::CONTENT_STATUS_ARCHIVED => "আর্কাইভ",
+        _ => "অজানা",
+    }
+}
+
+/// Take one post down, or restore a taken-down post
+/// (admin content remake): the products takedown model
+/// (migration 0078) carried to content (migration
+/// 0083). The flag is ORTHOGONAL to the seller-owned
+/// status — neither the status nor the publish stamp
+/// is touched, so a restore returns the post to exactly
+/// its seller-chosen state, and no seller status write
+/// can clear the flag. The gate order is the platform's
+/// one order: (1) the note validates BEFORE any
+/// database work, so a bad note beats both the 404 and
+/// the 409; (2) the store row locks first, then the
+/// post row (the platform's lock order); (3) the no-op
+/// check re-reads state under the lock, so a second
+/// admin's stale-screen restore can never silently
+/// erase a re-takedown; (4) flag, audit row and the
+/// owner's notice commit in the one transaction.
+pub async fn set_post_takedown(
+    pool: &PgPool,
+    admin_id: Uuid,
+    post_id: Uuid,
+    taken_down: bool,
+    note: Option<&str>,
+) -> Result<AdminPostDetail, ApiError> {
+    let note: String = if taken_down {
+        domain::validate_content_takedown_reason(note.unwrap_or(""))
+            .map_err(ApiError::bad_request)?
+    } else {
+        domain::validate_content_restore_note(note.unwrap_or("")).map_err(ApiError::bad_request)?
+    };
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin post takedown", e))?;
+    let store_id: Uuid = sqlx::query_scalar("SELECT store_id FROM store_posts WHERE id = $1")
+        .bind(post_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("load post store for takedown", e))?
+        .ok_or_else(|| ApiError::not_found("post not found"))?;
+    let store_name: String =
+        sqlx::query_scalar("SELECT name FROM stores WHERE id = $1 FOR UPDATE")
+            .bind(store_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| ApiError::internal("lock store for post takedown", e))?;
+    let current: LockedContent = sqlx::query_as(
+        "SELECT title, status, admin_hidden_at, admin_hidden_reason, \
+         admin_hidden_by_user_id FROM store_posts WHERE id = $1 FOR UPDATE",
+    )
+    .bind(post_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("lock post for takedown", e))?;
+    let is_hidden = current.admin_hidden_at.is_some();
+    if taken_down && is_hidden {
+        return Err(ApiError::conflict(
+            "পোস্টটি ইতিমধ্যে প্ল্যাটফর্ম থেকে সরিয়ে নেওয়া আছে — this post \
+             is already taken down",
+        ));
+    }
+    if !taken_down && !is_hidden {
+        return Err(ApiError::conflict(format!(
+            "পোস্টটি সরিয়ে নেওয়া হয়নি (বর্তমান অবস্থা: {}) — this post is \
+             not taken down",
+            content_status_label_bn(&current.status)
+        )));
+    }
+    if taken_down {
+        sqlx::query(
+            "UPDATE store_posts SET admin_hidden_at = now(), \
+             admin_hidden_by_user_id = $2, admin_hidden_reason = $3, \
+             updated_at = now() WHERE id = $1",
+        )
+        .bind(post_id)
+        .bind(admin_id)
+        .bind(&note)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("take post down", e))?;
+    } else {
+        sqlx::query(
+            "UPDATE store_posts SET admin_hidden_at = NULL, \
+             admin_hidden_by_user_id = NULL, admin_hidden_reason = NULL, \
+             updated_at = now() WHERE id = $1",
+        )
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("restore post", e))?;
+    }
+    let (action, detail) = if taken_down {
+        (
+            "content.takedown",
+            serde_json::json!({
+                "reason": note,
+                "store_id": store_id.to_string(),
+                "previous_status": current.status,
+                "kind": "post",
+            }),
+        )
+    } else {
+        (
+            "content.restore",
+            serde_json::json!({
+                "note": note,
+                "previous_reason": current.admin_hidden_reason,
+                "previous_hidden_by": current
+                    .admin_hidden_by_user_id
+                    .map(|id| id.to_string()),
+                "kind": "post",
+            }),
+        )
+    };
+    crate::audit::record_admin_action(
+        &mut *tx,
+        admin_id,
+        action,
+        "store_post",
+        Some(&post_id.to_string()),
+        Some(detail),
+    )
+    .await?;
+    let kind = if taken_down {
+        domain::NOTIFICATION_CONTENT_TAKEN_DOWN
+    } else {
+        domain::NOTIFICATION_CONTENT_RESTORED
+    };
+    crate::notices::enqueue_content_status_notice(
+        &mut tx,
+        store_id,
+        &store_name,
+        post_id,
+        &current.title,
+        kind,
+        taken_down.then_some(note.as_str()),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("commit post takedown", e))?;
+    get_admin_post(pool, post_id).await
+}
+
+/// Take one page down, or restore a taken-down page
+/// (admin content remake): the same model as
+/// [`set_post_takedown`], over `store_pages`.
+pub async fn set_page_takedown(
+    pool: &PgPool,
+    admin_id: Uuid,
+    page_id: Uuid,
+    taken_down: bool,
+    note: Option<&str>,
+) -> Result<AdminPageDetail, ApiError> {
+    let note: String = if taken_down {
+        domain::validate_content_takedown_reason(note.unwrap_or(""))
+            .map_err(ApiError::bad_request)?
+    } else {
+        domain::validate_content_restore_note(note.unwrap_or("")).map_err(ApiError::bad_request)?
+    };
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal("begin page takedown", e))?;
+    let store_id: Uuid = sqlx::query_scalar("SELECT store_id FROM store_pages WHERE id = $1")
+        .bind(page_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("load page store for takedown", e))?
+        .ok_or_else(|| ApiError::not_found("page not found"))?;
+    let store_name: String =
+        sqlx::query_scalar("SELECT name FROM stores WHERE id = $1 FOR UPDATE")
+            .bind(store_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| ApiError::internal("lock store for page takedown", e))?;
+    let current: LockedContent = sqlx::query_as(
+        "SELECT title, status, admin_hidden_at, admin_hidden_reason, \
+         admin_hidden_by_user_id FROM store_pages WHERE id = $1 FOR UPDATE",
+    )
+    .bind(page_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal("lock page for takedown", e))?;
+    let is_hidden = current.admin_hidden_at.is_some();
+    if taken_down && is_hidden {
+        return Err(ApiError::conflict(
+            "পেজটি ইতিমধ্যে প্ল্যাটফর্ম থেকে সরিয়ে নেওয়া আছে — this page \
+             is already taken down",
+        ));
+    }
+    if !taken_down && !is_hidden {
+        return Err(ApiError::conflict(format!(
+            "পেজটি সরিয়ে নেওয়া হয়নি (বর্তমান অবস্থা: {}) — this page is \
+             not taken down",
+            content_status_label_bn(&current.status)
+        )));
+    }
+    if taken_down {
+        sqlx::query(
+            "UPDATE store_pages SET admin_hidden_at = now(), \
+             admin_hidden_by_user_id = $2, admin_hidden_reason = $3, \
+             updated_at = now() WHERE id = $1",
+        )
+        .bind(page_id)
+        .bind(admin_id)
+        .bind(&note)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("take page down", e))?;
+    } else {
+        sqlx::query(
+            "UPDATE store_pages SET admin_hidden_at = NULL, \
+             admin_hidden_by_user_id = NULL, admin_hidden_reason = NULL, \
+             updated_at = now() WHERE id = $1",
+        )
+        .bind(page_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal("restore page", e))?;
+    }
+    let (action, detail) = if taken_down {
+        (
+            "content.takedown",
+            serde_json::json!({
+                "reason": note,
+                "store_id": store_id.to_string(),
+                "previous_status": current.status,
+                "kind": "page",
+            }),
+        )
+    } else {
+        (
+            "content.restore",
+            serde_json::json!({
+                "note": note,
+                "previous_reason": current.admin_hidden_reason,
+                "previous_hidden_by": current
+                    .admin_hidden_by_user_id
+                    .map(|id| id.to_string()),
+                "kind": "page",
+            }),
+        )
+    };
+    crate::audit::record_admin_action(
+        &mut *tx,
+        admin_id,
+        action,
+        "store_page",
+        Some(&page_id.to_string()),
+        Some(detail),
+    )
+    .await?;
+    let kind = if taken_down {
+        domain::NOTIFICATION_CONTENT_TAKEN_DOWN
+    } else {
+        domain::NOTIFICATION_CONTENT_RESTORED
+    };
+    crate::notices::enqueue_content_status_notice(
+        &mut tx,
+        store_id,
+        &store_name,
+        page_id,
+        &current.title,
+        kind,
+        taken_down.then_some(note.as_str()),
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal("commit page takedown", e))?;
+    get_admin_page(pool, page_id).await
+}
+
 /// One post row as the seller data export carries it:
 /// the full stored content (it is the seller's own
 /// writing — the export is their backup).
@@ -1590,6 +2208,7 @@ pub async fn list_public_pages(pool: &PgPool, slug: &str) -> Result<PublicPageLi
     let items: Vec<PublicPageSummary> = sqlx::query_as(
         "SELECT slug, title FROM store_pages \
          WHERE store_id = $1 AND status = 'published' AND show_in_nav = true \
+         AND admin_hidden_at IS NULL \
          ORDER BY position ASC, created_at ASC, id ASC",
     )
     .bind(store.id)
@@ -1621,7 +2240,8 @@ pub async fn get_public_page(
     let store = public_store(pool, slug).await?;
     sqlx::query_as(&format!(
         "SELECT {PAGE_COLUMNS} FROM store_pages \
-         WHERE store_id = $1 AND slug = $2 AND status = 'published'"
+         WHERE store_id = $1 AND slug = $2 AND status = 'published' \
+         AND admin_hidden_at IS NULL"
     ))
     .bind(store.id)
     .bind(page_slug)
@@ -1723,7 +2343,11 @@ pub async fn list_public_posts(
 /// uniform 404: the liveness check runs the domain
 /// rule itself (status + schedule), so a draft, a
 /// scheduled post, an archived post and a missing slug
-/// are indistinguishable.
+/// are indistinguishable. A platform-taken-down post
+/// (admin content remake) joins the same uniform 404 —
+/// the flag is checked here in Rust because this helper
+/// gates on the domain rule rather than on the shared
+/// SQL fragment.
 async fn load_live_post(
     pool: &PgPool,
     store: &Store,
@@ -1735,7 +2359,7 @@ async fn load_live_post(
         row.published_at.map(|at| at.timestamp()),
         Utc::now().timestamp(),
     );
-    if !live {
+    if !live || row.admin_hidden_at.is_some() {
         return Err(ApiError::not_found("post not found"));
     }
     Ok(row)
@@ -1753,12 +2377,14 @@ async fn post_neighbour(
         "SELECT slug, title FROM store_posts \
          WHERE store_id = $1 AND status = 'published' \
          AND published_at IS NOT NULL AND published_at <= now() \
+         AND admin_hidden_at IS NULL \
          AND (published_at, id) > ($2, $3) \
          ORDER BY published_at ASC, id ASC LIMIT 1"
     } else {
         "SELECT slug, title FROM store_posts \
          WHERE store_id = $1 AND status = 'published' \
          AND published_at IS NOT NULL AND published_at <= now() \
+         AND admin_hidden_at IS NULL \
          AND (published_at, id) < ($2, $3) \
          ORDER BY published_at DESC, id DESC LIMIT 1"
     };
@@ -1862,6 +2488,7 @@ impl DiscoveryRow {
 
 const DISCOVERY_POST_COLUMNS: &str = "p.id, p.store_id, p.slug, p.title, p.body, \
     p.excerpt, p.tags, p.cover_image_url, p.status, p.published_at, p.word_count, \
+    p.admin_hidden_at, p.admin_hidden_reason, \
     p.created_at, p.updated_at, s.slug AS store_slug, s.name AS store_name";
 
 /// The platform blog discovery list: the newest live
@@ -2349,7 +2976,9 @@ pub async fn list_followed_posts_handler(
 #[derive(Deserialize)]
 pub struct AdminContentQuery {
     pub status: Option<String>,
+    pub store: Option<String>,
     pub q: Option<String>,
+    pub sort: Option<String>,
     pub page: Option<i64>,
     pub limit: Option<i64>,
 }
@@ -2359,18 +2988,31 @@ pub struct AdminStatusInput {
     pub status: String,
 }
 
+/// The takedown/restore body (admin content remake):
+/// one optional note, validated by the service — the
+/// body itself stays optional at the extractor so a
+/// missing body reaches the service's bilingual 400
+/// instead of dying as a plain-text extractor
+/// rejection (the products pattern).
+#[derive(Deserialize)]
+pub struct TakedownContentInput {
+    pub note: Option<String>,
+}
+
 pub async fn list_admin_posts_handler(
     State(state): State<AppState>,
     user: AuthUser,
     Query(query): Query<AdminContentQuery>,
-) -> Result<Json<AdminContentList<AdminPostRow>>, ApiError> {
+) -> Result<Json<AdminPostList>, ApiError> {
     require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
     Ok(Json(
         list_admin_posts(
             pool,
             query.status.as_deref(),
+            query.store.as_deref(),
             query.q.as_deref(),
+            query.sort.as_deref(),
             query.page,
             query.limit,
         )
@@ -2382,19 +3024,41 @@ pub async fn list_admin_pages_handler(
     State(state): State<AppState>,
     user: AuthUser,
     Query(query): Query<AdminContentQuery>,
-) -> Result<Json<AdminContentList<AdminPageRow>>, ApiError> {
+) -> Result<Json<AdminPageList>, ApiError> {
     require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
     Ok(Json(
         list_admin_pages(
             pool,
             query.status.as_deref(),
+            query.store.as_deref(),
             query.q.as_deref(),
+            query.sort.as_deref(),
             query.page,
             query.limit,
         )
         .await?,
     ))
+}
+
+pub async fn get_admin_post_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(post_id): Path<Uuid>,
+) -> Result<Json<AdminPostDetail>, ApiError> {
+    require_admin(&state, &user).await?;
+    let pool = state.require_pool()?;
+    Ok(Json(get_admin_post(pool, post_id).await?))
+}
+
+pub async fn get_admin_page_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(page_id): Path<Uuid>,
+) -> Result<Json<AdminPageDetail>, ApiError> {
+    require_admin(&state, &user).await?;
+    let pool = state.require_pool()?;
+    Ok(Json(get_admin_page(pool, page_id).await?))
 }
 
 pub async fn set_admin_post_status_handler(
@@ -2420,5 +3084,61 @@ pub async fn set_admin_page_status_handler(
     let pool = state.require_pool()?;
     Ok(Json(
         set_admin_page_status(pool, user.user_id, page_id, &input.status).await?,
+    ))
+}
+
+pub async fn takedown_admin_post_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(post_id): Path<Uuid>,
+    body: Option<Json<TakedownContentInput>>,
+) -> Result<Json<AdminPostDetail>, ApiError> {
+    let admin = require_admin(&state, &user).await?;
+    let pool = state.require_pool()?;
+    let note = body.and_then(|Json(input)| input.note);
+    Ok(Json(
+        set_post_takedown(pool, admin.id, post_id, true, note.as_deref()).await?,
+    ))
+}
+
+pub async fn restore_admin_post_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(post_id): Path<Uuid>,
+    body: Option<Json<TakedownContentInput>>,
+) -> Result<Json<AdminPostDetail>, ApiError> {
+    let admin = require_admin(&state, &user).await?;
+    let pool = state.require_pool()?;
+    let note = body.and_then(|Json(input)| input.note);
+    Ok(Json(
+        set_post_takedown(pool, admin.id, post_id, false, note.as_deref()).await?,
+    ))
+}
+
+pub async fn takedown_admin_page_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(page_id): Path<Uuid>,
+    body: Option<Json<TakedownContentInput>>,
+) -> Result<Json<AdminPageDetail>, ApiError> {
+    let admin = require_admin(&state, &user).await?;
+    let pool = state.require_pool()?;
+    let note = body.and_then(|Json(input)| input.note);
+    Ok(Json(
+        set_page_takedown(pool, admin.id, page_id, true, note.as_deref()).await?,
+    ))
+}
+
+pub async fn restore_admin_page_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(page_id): Path<Uuid>,
+    body: Option<Json<TakedownContentInput>>,
+) -> Result<Json<AdminPageDetail>, ApiError> {
+    let admin = require_admin(&state, &user).await?;
+    let pool = state.require_pool()?;
+    let note = body.and_then(|Json(input)| input.note);
+    Ok(Json(
+        set_page_takedown(pool, admin.id, page_id, false, note.as_deref()).await?,
     ))
 }
