@@ -2172,7 +2172,7 @@ pub async fn get_admin_media(
         .acquire()
         .await
         .map_err(|e| ApiError::internal("acquire for media detail", e))?;
-    let references = load_media_references(&mut *conn, &row).await?;
+    let references = load_media_references(&mut conn, &row).await?;
     let audit_entries =
         crate::audit::list_audit_for_target(pool, "product_image", &image_id.to_string(), 20)
             .await?;
@@ -2253,7 +2253,7 @@ pub async fn delete_admin_media(
     .await
     .map_err(|e| ApiError::internal("load image for admin delete", e))?;
     let row = row.ok_or_else(|| ApiError::not_found("image not found"))?;
-    let references = load_media_references(&mut *tx, &row).await?;
+    let references = load_media_references(&mut tx, &row).await?;
     if !references.usages.is_empty() && !force {
         let phrases: Vec<&'static str> = references
             .usages
@@ -2302,7 +2302,7 @@ pub async fn delete_admin_media(
     )
     .await?;
     crate::notices::enqueue_product_status_notice(
-        &mut *tx,
+        &mut tx,
         references.store_id,
         &references.store_name,
         row.product_id,
