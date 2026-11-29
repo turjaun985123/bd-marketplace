@@ -304,8 +304,8 @@ async fn admincontentd_suspension_and_discovery_sealing() {
     // and NO follower notice fires for a hidden post.
     let (status, _) = call(
         &app,
-        Method::PATCH,
-        &format!("/v1/seller/store/posts/{post_b_id}"),
+        Method::POST,
+        &format!("/v1/seller/store/posts/{post_b_id}/status"),
         Some(json!({ "status": "draft" })),
         Some(&seller),
     )
