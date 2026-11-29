@@ -86,6 +86,17 @@
 //!   notified the seller at all — a takedown was visible
 //!   only as an unexplained status change in the
 //!   seller's own list.
+//! - `product_image_removed` (admin media remake) —
+//!   `product_images::delete_admin_media`, to the store
+//!   owner, inside the delete's own transaction, through
+//!   the product funnel
+//!   ([`enqueue_product_status_notice`]) with the
+//!   admin's required reason always attached. The
+//!   wording says PERMANENT and names the image only —
+//!   the product itself was not removed. Before this
+//!   remake the media delete notified nobody: a seller
+//!   saw a photo (possibly their primary) vanish with
+//!   no explanation anywhere.
 //! - `coupon_deactivated` / `coupon_reactivated` (admin
 //!   coupons remake) — `coupons::set_admin_coupon_active`,
 //!   to the store owner, inside the transition's own

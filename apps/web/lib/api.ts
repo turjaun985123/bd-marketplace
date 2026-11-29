@@ -272,6 +272,90 @@ export interface AdminMediaItem extends ProductImageView {
   product_title: string;
   store_id: string;
   store_slug: string;
+  /** Owning store's display name (admin media remake). */
+  store_name: string;
+  /** Owning store's status: active | suspended (admin media remake). */
+  store_status: string;
+  /**
+   * The stored object key for uploads, null for
+   * external images. The uploader is NOT recorded
+   * anywhere in the schema — the store is the only
+   * provenance that exists (admin media remake).
+   */
+  storage_key: string | null;
+  /** SHA-256 of the upload bytes, when known. */
+  content_hash: string | null;
+}
+
+/**
+ * The whole-library media summary (admin media
+ * remake). The product-image scalars reuse the
+ * Overview metrics definitions verbatim; the other
+ * families are counted with the orphan reaper's own
+ * URL-parse rule, so this page and the worker can
+ * never disagree about what is referenced.
+ */
+export interface AdminMediaSummary {
+  product_images_total: number;
+  product_images_stored: number;
+  product_images_external: number;
+  product_images_primary: number;
+  /** SUM(size_bytes) over product images — original upload bytes only. */
+  original_upload_bytes: number;
+  banner_images: number;
+  review_photos: number;
+  branding_images: number;
+  post_covers: number;
+  layout_images: number;
+  /**
+   * Objects in the store referenced by NOTHING the
+   * reaper's census knows — null when the store
+   * listing itself failed.
+   */
+  orphaned_objects: number | null;
+}
+
+/** GET /v1/admin/media — the canon list envelope (admin media remake). */
+export interface AdminMediaList {
+  items: AdminMediaItem[];
+  total: number;
+  page: number;
+  limit: number;
+  summary: AdminMediaSummary;
+}
+
+/** A product variant an image is pinned to (admin media remake). */
+export interface AdminMediaVariantRef {
+  id: string;
+  name: string;
+  sku: string | null;
+  is_active: boolean;
+}
+
+/**
+ * Where one image is used — computed by the same
+ * service function that guards the delete, so the
+ * detail page and the 409 can never disagree
+ * (admin media remake).
+ */
+export interface AdminMediaReferences {
+  product_id: string;
+  product_title: string;
+  product_status: string;
+  product_taken_down: boolean;
+  store_id: string;
+  store_name: string;
+  store_slug: string;
+  store_status: string;
+  variant: AdminMediaVariantRef | null;
+  product_image_count: number;
+  usages: string[];
+}
+
+/** GET /v1/admin/media/{id} — item + references + audit history. */
+export interface AdminMediaDetail extends AdminMediaItem {
+  references: AdminMediaReferences;
+  audit_entries: AdminAuditEntry[];
 }
 
 /** One failed file of a bulk upload (Wave 51 extension). */
@@ -1790,20 +1874,56 @@ export function attachProductImageFromWeb(
   });
 }
 
-/** GET /v1/admin/media — the newest images across all stores (admin). */
+/** GET /v1/admin/media — the canon list envelope (admin media remake). */
 export function listAdminMedia(
   token: string,
-  storeSlug?: string
-): Promise<AdminMediaItem[]> {
-  const qs = storeSlug ? `?store=${encodeURIComponent(storeSlug)}` : "";
-  return call(`/v1/admin/media${qs}`, { token });
+  params?: {
+    store?: string;
+    source?: "upload" | "external";
+    q?: string;
+    sort?: string;
+    page?: number;
+    limit?: number;
+  }
+): Promise<AdminMediaList> {
+  const search = new URLSearchParams();
+  if (params?.store) search.set("store", params.store);
+  if (params?.source) search.set("source", params.source);
+  if (params?.q) search.set("q", params.q);
+  if (params?.sort) search.set("sort", params.sort);
+  if (params?.page) search.set("page", String(params.page));
+  if (params?.limit) search.set("limit", String(params.limit));
+  const qs = search.toString();
+  return call(`/v1/admin/media${qs ? `?${qs}` : ""}`, { token });
 }
 
-/** DELETE /v1/admin/media/{imageId} — audited moderation delete (admin). */
-export function deleteAdminMedia(token: string, imageId: string): Promise<void> {
+/** GET /v1/admin/media/{imageId} — item + references + audit history (admin). */
+export function getAdminMedia(
+  token: string,
+  imageId: string
+): Promise<AdminMediaDetail> {
+  return call(`/v1/admin/media/${encodeURIComponent(imageId)}`, { token });
+}
+
+/**
+ * DELETE /v1/admin/media/{imageId} — the reasoned,
+ * usage-guarded moderation delete (admin media
+ * remake). The reason is REQUIRED; an in-use image
+ * (primary / sole / variant-pinned) answers 409 with
+ * the references named in `details` unless `force`
+ * is set. The delete is audited with a full snapshot
+ * and the store owner is notified with the reason.
+ */
+export function deleteAdminMedia(
+  token: string,
+  imageId: string,
+  reason: string,
+  force: boolean
+): Promise<void> {
   return call(`/v1/admin/media/${encodeURIComponent(imageId)}`, {
     method: "DELETE",
     token,
+    body: { reason, force },
   });
 }
 

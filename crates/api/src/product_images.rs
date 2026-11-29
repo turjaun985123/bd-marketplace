@@ -1415,29 +1415,161 @@ pub async fn attach_product_image_from_web(
 
 /// The orphan reaper's report (Wave 51 extension): how
 /// many objects the store holds, how many the database
-/// accounts for, and how many orphans were deleted.
+/// accounts for, how many orphans were deleted, and how
+/// many deletes failed (admin media remake: one bad key
+/// no longer aborts the pass — failures are counted and
+/// logged, and the next cycle retries them).
 #[derive(Debug, Clone, Serialize)]
 pub struct MediaReapReport {
     pub scanned: i64,
     pub known: i64,
     pub deleted: i64,
+    pub failed: i64,
+}
+
+/// Recover the base key a stored media URL names (admin
+/// media remake): the inverse of
+/// `media::public_url_for_key(original_key(base))`, made
+/// tolerant of every spelling a URL column can actually
+/// hold. The canonical stored form is
+/// `<public_base><base>-orig`. The same object is also
+/// named by an ABSOLUTE own-host URL — a seller pastes
+/// `https://host/media/<base>-orig` into a branding or
+/// cover field whose validator demands http(s) — and by
+/// a DERIVED-size URL (`<base>-600.webp`, the shape
+/// `media::sized_url` produces). All three must parse,
+/// or the reaper treats a live object as an orphan: the
+/// pre-remake arms accepted only the exact canonical
+/// spelling, so any of the other forms silently lost
+/// its protection. A query string or fragment never
+/// names a different object and is cut first. Returns
+/// None for anything that does not end in one of this
+/// store's object forms — external hotlinks land there
+/// and are correctly ignored.
+fn media_base_key_from_url(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let base = media::public_base();
+    let key = if let Some(rest) = path.strip_prefix(base) {
+        rest.to_string()
+    } else if base == "/media/" {
+        // The absolute own-host spelling of a local URL.
+        path.split("/media/").nth(1)?.to_string()
+    } else {
+        return None;
+    };
+    if let Some(base_key) = key.strip_suffix("-orig") {
+        if !base_key.is_empty() {
+            return Some(base_key.to_string());
+        }
+        return None;
+    }
+    for width in domain::DERIVED_IMAGE_WIDTHS {
+        if let Some(base_key) = key.strip_suffix(&format!("-{width}.webp")) {
+            if !base_key.is_empty() {
+                return Some(base_key.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Register every object a stored media URL names in
+/// the reaper's known set. A URL that carries this
+/// store's `-orig` marker but does not parse is a
+/// systematic break (a public-base migration, a new URL
+/// form) — it is logged, never silently skipped: the
+/// pre-remake arms' bare `continue` made exactly that
+/// failure invisible while live images were deleted.
+fn register_url_key(known: &mut std::collections::HashSet<String>, url: &str) {
+    match media_base_key_from_url(url) {
+        Some(base_key) => known.extend(media::all_object_keys(&base_key, None)),
+        None => {
+            if url.contains("-orig") {
+                eprintln!("media reaper: stored URL does not parse back to a key: {url}");
+            }
+        }
+    }
+}
+
+/// Every branding URL value in the database (logo and
+/// banner of every store, flattened) — the raw material
+/// of the reaper's branding arm and of the admin media
+/// summary's branding count, from ONE query so the two
+/// can never disagree.
+async fn branding_url_values(pool: &PgPool) -> Result<Vec<Option<String>>, ApiError> {
+    let stores: Vec<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT logo_url, banner_url FROM stores")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| ApiError::internal("list branding urls for reaper", e))?;
+    Ok(stores
+        .into_iter()
+        .flat_map(|(logo_url, banner_url)| [logo_url, banner_url])
+        .collect())
+}
+
+/// Every blog-post cover URL value in the database —
+/// the raw material of the reaper's cover arm and of
+/// the admin media summary's cover count (one query,
+/// shared with [`branding_url_values`]' rule).
+async fn cover_url_values(pool: &PgPool) -> Result<Vec<Option<String>>, ApiError> {
+    sqlx::query_scalar("SELECT cover_image_url FROM store_posts")
+        .fetch_all(pool)
+        .await
+        .map_err(|e| ApiError::internal("list post cover urls for reaper", e))
+}
+
+/// Every storefront-section image URL in the database:
+/// `layout -> sections[] -> config -> image_url` over
+/// every `store_layouts` row (admin media remake). Only
+/// the `hero` and `image_banner` section types carry
+/// the field in this build, but the scan takes the
+/// field wherever it appears — a verbatim-preserved
+/// future section type is covered the day it ships.
+/// Disabled and out-of-window sections are scanned
+/// too: the reference is live data that can be
+/// re-enabled, and deleting its object would break it
+/// then.
+async fn layout_image_url_values(pool: &PgPool) -> Result<Vec<String>, ApiError> {
+    sqlx::query_scalar(
+        "SELECT s.section -> 'config' ->> 'image_url' \
+         FROM store_layouts, \
+         LATERAL jsonb_array_elements( \
+             CASE WHEN jsonb_typeof(layout -> 'sections') = 'array' \
+                  THEN layout -> 'sections' ELSE '[]'::jsonb END \
+         ) AS s (section) \
+         WHERE s.section -> 'config' ->> 'image_url' IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("list layout image urls for reaper", e))
 }
 
 /// Collect every object key the DATABASE accounts for:
 /// product images (rows carry their base key + width),
-/// review photos (deterministic per-review base), home
-/// banner uploads (rows carry their base key + width —
-/// added by the admin banners remake: without this arm the
-/// reaper, which lists EVERY object in the store, treated
-/// live banner images as orphans and deleted them on the
-/// next worker cycle while their rows still pointed at
-/// them), branding objects whose store URL points at
-/// this deployment's own media base (an S3 deployment's
-/// branding URLs name the endpoint — those bases are
-/// added too when they parse back to a `stores/` key),
-/// and blog-post covers named by `store_posts.
-/// cover_image_url` (added by the admin content remake:
-/// the same omission, repeated for Wave 59 covers).
+/// review photos (rows carry their base key + width —
+/// admin media remake: the arm reads the STORED key;
+/// it used to reconstruct `reviews/<id>/photo` from the
+/// row id and merely gate on the column being non-null,
+/// a coupling that would silently un-protect every
+/// review photo the day the writer's key format moved),
+/// home banner uploads (rows carry their base key +
+/// width — added by the admin banners remake: without
+/// this arm the reaper, which lists EVERY object in the
+/// store, treated live banner images as orphans and
+/// deleted them on the next worker cycle while their
+/// rows still pointed at them), branding objects named
+/// by store URLs, blog-post covers named by
+/// `store_posts.cover_image_url` (added by the admin
+/// content remake: the same omission, repeated for
+/// Wave 59 covers), and storefront-section images named
+/// by `store_layouts` configs (admin media remake: the
+/// last unscanned field that can hold a media URL).
+/// The URL arms parse through
+/// [`media_base_key_from_url`], which accepts the
+/// canonical, absolute-own-host and derived-size
+/// spellings alike.
 async fn known_media_keys(pool: &PgPool) -> Result<std::collections::HashSet<String>, ApiError> {
     let mut known = std::collections::HashSet::new();
     let images: Vec<(String, Option<i32>)> = sqlx::query_as(
@@ -1458,62 +1590,28 @@ async fn known_media_keys(pool: &PgPool) -> Result<std::collections::HashSet<Str
     for (base_key, width) in &banner_images {
         known.extend(media::all_object_keys(base_key, *width));
     }
-    let reviews: Vec<(Uuid, Option<i32>)> = sqlx::query_as(
-        "SELECT id, image_width FROM reviews WHERE image_storage_key IS NOT NULL",
+    let reviews: Vec<(String, Option<i32>)> = sqlx::query_as(
+        "SELECT image_storage_key, image_width FROM reviews \
+         WHERE image_storage_key IS NOT NULL",
     )
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("list review keys for reaper", e))?;
-    for (review_id, width) in &reviews {
-        known.extend(media::all_object_keys(&format!("reviews/{review_id}/photo"), *width));
+    for (base_key, width) in &reviews {
+        known.extend(media::all_object_keys(base_key, *width));
     }
-    let stores: Vec<(Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT logo_url, banner_url FROM stores")
-            .fetch_all(pool)
-            .await
-            .map_err(|e| ApiError::internal("list branding urls for reaper", e))?;
-    for (logo_url, banner_url) in &stores {
-        for url in [logo_url, banner_url] {
-            let Some(url) = url else { continue };
-            // A branding URL names its original object;
-            // strip the public base and the -orig suffix
-            // to recover the base key.
-            let Some(key) = url.strip_prefix(media::public_base()) else {
-                continue;
-            };
-            let Some(base) = key.strip_suffix("-orig") else {
-                continue;
-            };
-            if base.starts_with("stores/") {
-                known.extend(media::all_object_keys(base, None));
-            }
+    for url in branding_url_values(pool).await? {
+        if let Some(url) = &url {
+            register_url_key(&mut known, url);
         }
     }
-    // Admin content remake: blog-post covers (Wave 59)
-    // live in the same object space under
-    // `stores/<store>/posts/<post>/cover`, named only by
-    // the post row's `cover_image_url` — without this arm
-    // the reaper treated every uploaded cover as an
-    // orphan and deleted it on the next worker cycle
-    // while its post still pointed at it (the home-banner
-    // bug class, repeated). Hotlinked covers name another
-    // host entirely and simply never parse back to a key.
-    let covers: Vec<Option<String>> =
-        sqlx::query_scalar("SELECT cover_image_url FROM store_posts")
-            .fetch_all(pool)
-            .await
-            .map_err(|e| ApiError::internal("list post cover urls for reaper", e))?;
-    for cover_url in &covers {
-        let Some(url) = cover_url else { continue };
-        let Some(key) = url.strip_prefix(media::public_base()) else {
-            continue;
-        };
-        let Some(base) = key.strip_suffix("-orig") else {
-            continue;
-        };
-        if base.starts_with("stores/") {
-            known.extend(media::all_object_keys(base, None));
+    for url in cover_url_values(pool).await? {
+        if let Some(url) = &url {
+            register_url_key(&mut known, url);
         }
+    }
+    for url in layout_image_url_values(pool).await? {
+        register_url_key(&mut known, &url);
     }
     Ok(known)
 }
@@ -1528,27 +1626,66 @@ async fn known_media_keys(pool: &PgPool) -> Result<std::collections::HashSet<Str
 /// database positively does not name its key — and the
 /// pass is idempotent, so the worker may run it every
 /// cycle.
+///
+/// Admin media remake hardening, two parts. (1) The
+/// census is a snapshot taken before the listing, but
+/// uploads are object-first: an upload whose objects
+/// landed before the snapshot and whose row commits
+/// DURING the pass would be deleted from under its own
+/// insert. On the first unknown key the census is
+/// re-run once, and anything it now names is spared —
+/// the pass then only deletes what the database still
+/// does not name at delete time. (2) One failing delete
+/// no longer aborts the pass (the pre-remake `?` lost
+/// the whole report and masked partial deletions):
+/// failures are counted in the report and logged.
 pub async fn reap_orphan_media(state: &AppState) -> Result<MediaReapReport, ApiError> {
     let pool = state.require_pool()?;
     let known = known_media_keys(pool).await?;
     let listed = state.media_store.list("").await?;
+    let mut rechecked: Option<std::collections::HashSet<String>> = None;
     let mut deleted: i64 = 0;
+    let mut failed: i64 = 0;
     for key in &listed {
-        if !known.contains(key) {
-            state.media_store.delete(key).await?;
-            deleted += 1;
+        if known.contains(key) {
+            continue;
+        }
+        if rechecked.is_none() {
+            rechecked = Some(known_media_keys(pool).await?);
+        }
+        if rechecked
+            .as_ref()
+            .is_some_and(|set| set.contains(key))
+        {
+            continue;
+        }
+        match state.media_store.delete(key).await {
+            Ok(()) => deleted += 1,
+            Err(err) => {
+                eprintln!(
+                    "media reaper: delete of {key} failed ({}): {}",
+                    err.code, err.message
+                );
+                failed += 1;
+            }
         }
     }
     Ok(MediaReapReport {
         scanned: listed.len() as i64,
         known: known.len() as i64,
         deleted,
+        failed,
     })
 }
 
-/// One image in the ADMIN media list (Wave 51 extension):
-/// the seller media item plus the store's slug, so a
-/// moderator can find the shop responsible for a photo.
+/// One image in the ADMIN media list (Wave 51 extension,
+/// rebuilt by the admin media remake): the seller media
+/// item plus the owning product and store, so a
+/// moderator can find the shop responsible for a photo —
+/// and, since the remake, the exact storage key and
+/// content hash, which a moderator removing a
+/// policy-breaking file needs to name the object (the
+/// seller views never expose either).
 #[derive(Debug, Serialize)]
 pub struct AdminMediaItem {
     #[serde(flatten)]
@@ -1556,62 +1693,553 @@ pub struct AdminMediaItem {
     pub product_title: String,
     pub store_id: Uuid,
     pub store_slug: String,
+    pub store_name: String,
+    pub store_status: String,
+    pub storage_key: Option<String>,
+    pub content_hash: Option<String>,
 }
 
-/// The admin media list (Wave 51 extension): the newest
-/// product images across ALL stores — the moderation
-/// surface for imagery (a platform admin removes a
-/// policy-breaking photo here; the delete is audited).
-pub async fn list_admin_media(
-    pool: &PgPool,
-    store_slug: Option<&str>,
-) -> Result<Vec<AdminMediaItem>, ApiError> {
-    #[derive(FromRow)]
-    struct AdminMediaRow {
-        #[sqlx(flatten)]
-        image: ProductImageRow,
-        product_title: String,
-        store_id: Uuid,
-        store_slug: String,
-    }
-    let rows: Vec<AdminMediaRow> = sqlx::query_as(
-        "SELECT pi.id, pi.product_id, pi.variant_id, pi.storage_key, pi.external_url, \
-         pi.width, pi.height, pi.size_bytes, pi.position, pi.is_primary, pi.alt_text, \
-         pi.content_hash, pi.original_filename, pi.created_at, p.title AS product_title, p.store_id, \
-         s.slug AS store_slug \
-         FROM product_images pi \
-         JOIN products p ON p.id = pi.product_id \
-         JOIN stores s ON s.id = p.store_id \
-         WHERE ($1::text IS NULL OR s.slug = $1) \
-         ORDER BY pi.created_at DESC LIMIT 200",
-    )
-    .bind(store_slug)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| ApiError::internal("list admin media", e))?;
-    Ok(rows
-        .into_iter()
-        .map(|row| AdminMediaItem {
+#[derive(FromRow)]
+struct AdminMediaRow {
+    #[sqlx(flatten)]
+    image: ProductImageRow,
+    product_title: String,
+    store_id: Uuid,
+    store_slug: String,
+    store_name: String,
+    store_status: String,
+}
+
+impl From<AdminMediaRow> for AdminMediaItem {
+    fn from(row: AdminMediaRow) -> Self {
+        AdminMediaItem {
+            storage_key: row.image.storage_key.clone(),
+            content_hash: row.image.content_hash.clone(),
             image: ProductImageView::from(&row.image),
             product_title: row.product_title,
             store_id: row.store_id,
             store_slug: row.store_slug,
+            store_name: row.store_name,
+            store_status: row.store_status,
+        }
+    }
+}
+
+const ADMIN_MEDIA_COLUMNS: &str = "pi.id, pi.product_id, pi.variant_id, pi.storage_key, \
+    pi.external_url, pi.width, pi.height, pi.size_bytes, pi.position, pi.is_primary, \
+    pi.alt_text, pi.content_hash, pi.original_filename, pi.created_at, \
+    p.title AS product_title, p.store_id, s.slug AS store_slug, \
+    s.name AS store_name, s.status AS store_status";
+
+/// The whole-library summary of the admin media list
+/// (admin media remake): counts over EVERY media
+/// reference in the database, never narrowed by the
+/// caller's filters. The product-image scalars use the
+/// admin metrics block's definitions verbatim
+/// (`metrics.rs`), so this page and the Overview can
+/// never show two different totals for the same rows.
+/// The other families are counted by the SAME rule the
+/// orphan reaper applies — a reference counts when the
+/// census names it — so the summary and the worker's
+/// behaviour cannot disagree either.
+#[derive(Debug, Serialize)]
+pub struct AdminMediaSummary {
+    pub product_images_total: i64,
+    pub product_images_stored: i64,
+    pub product_images_external: i64,
+    pub product_images_primary: i64,
+    /// SUM(size_bytes) over product_images: the
+    /// ORIGINAL upload bytes the database recorded.
+    /// Derived sizes are not in this figure, and
+    /// neither are the other families' bytes (banners
+    /// and review photos record no size at all).
+    pub original_upload_bytes: i64,
+    /// Home-banner uploads (rows carrying a key).
+    pub banner_images: i64,
+    /// Review photos (rows carrying a key).
+    pub review_photos: i64,
+    /// Store branding images (logo/banner URLs that
+    /// parse back to a key in this deployment's store).
+    pub branding_images: i64,
+    /// Blog-post covers that parse back to a key.
+    pub post_covers: i64,
+    /// Storefront-section images that parse back to a
+    /// key.
+    pub layout_images: i64,
+    /// Objects in the store that NO database reference
+    /// names — the reaper's next collection, computed
+    /// from the reaper's own census. Null when the
+    /// store cannot be listed from this process.
+    pub orphaned_objects: Option<i64>,
+}
+
+/// One page of the admin media list (admin media
+/// remake): the canon envelope the pre-remake bare
+/// array (hard-capped at the newest 200 rows) lacked.
+#[derive(Debug, Serialize)]
+pub struct AdminMediaList {
+    pub items: Vec<AdminMediaItem>,
+    pub total: i64,
+    pub page: i64,
+    pub limit: i64,
+    pub summary: AdminMediaSummary,
+}
+
+/// The admin media list's validated filters (admin
+/// media remake): fail-closed, in the seller library's
+/// and the content queue's style — an unknown source or
+/// sort is a 400 naming the allowed set, never a silent
+/// ignore. An unknown STORE slug is not an error: it is
+/// an honest empty list (the Wave 51 behaviour).
+struct AdminMediaFilters {
+    store_slug: Option<String>,
+    stored: Option<bool>,
+    pattern: Option<String>,
+    sort: domain::MediaSort,
+}
+
+fn admin_media_filters(
+    store: Option<&str>,
+    source: Option<&str>,
+    q: Option<&str>,
+    sort: Option<&str>,
+) -> Result<AdminMediaFilters, ApiError> {
+    let stored = match source.map(str::trim) {
+        None | Some("") => None,
+        Some("upload") => Some(true),
+        Some("external") => Some(false),
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "unknown media source filter '{other}' (upload | external)"
+            )))
+        }
+    };
+    let sort = domain::validate_media_list_sort(
+        sort.map(str::trim).filter(|value| !value.is_empty()),
+    )
+    .map_err(ApiError::bad_request)?;
+    let store_slug = store
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let pattern = q
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(domain::search_like_pattern);
+    Ok(AdminMediaFilters {
+        store_slug,
+        stored,
+        pattern,
+        sort,
+    })
+}
+
+/// The ORDER BY fragment for one validated media sort:
+/// fixed text per variant (user input never reaches
+/// the SQL), every variant ending in the id tiebreaker
+/// so paging is deterministic.
+fn media_order_by(sort: domain::MediaSort) -> &'static str {
+    match sort {
+        domain::MediaSort::Newest => "pi.created_at DESC, pi.id DESC",
+        domain::MediaSort::Oldest => "pi.created_at ASC, pi.id ASC",
+        domain::MediaSort::Largest => {
+            "pi.size_bytes DESC NULLS LAST, pi.created_at DESC, pi.id DESC"
+        }
+        domain::MediaSort::Smallest => {
+            "pi.size_bytes ASC NULLS LAST, pi.created_at ASC, pi.id ASC"
+        }
+    }
+}
+
+/// Count the stored-URL references of one family that
+/// parse back to a key in this deployment's store —
+/// the reaper's own rule, applied to the summary.
+fn count_parseable_urls(urls: &[Option<String>]) -> i64 {
+    urls.iter()
+        .filter(|url| {
+            url.as_deref()
+                .is_some_and(|value| media_base_key_from_url(value).is_some())
         })
-        .collect())
+        .count() as i64
+}
+
+async fn admin_media_summary(
+    state: &AppState,
+    pool: &PgPool,
+) -> Result<AdminMediaSummary, ApiError> {
+    let (total, stored, external, primary, bytes): (i64, i64, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT COUNT(*)::bigint, \
+             COUNT(*) FILTER (WHERE storage_key IS NOT NULL)::bigint, \
+             COUNT(*) FILTER (WHERE external_url IS NOT NULL)::bigint, \
+             COUNT(*) FILTER (WHERE is_primary)::bigint, \
+             COALESCE(SUM(size_bytes), 0)::bigint FROM product_images",
+        )
+        .fetch_one(pool)
+        .await
+        .map_err(|e| ApiError::internal("admin media summary (product images)", e))?;
+    let banner_images: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM home_banners WHERE storage_key IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("admin media summary (banners)", e))?;
+    let review_photos: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM reviews WHERE image_storage_key IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("admin media summary (reviews)", e))?;
+    let branding_images = count_parseable_urls(&branding_url_values(pool).await?);
+    let post_covers = count_parseable_urls(&cover_url_values(pool).await?);
+    let layout_urls: Vec<Option<String>> = layout_image_url_values(pool)
+        .await?
+        .into_iter()
+        .map(Some)
+        .collect();
+    let layout_images = count_parseable_urls(&layout_urls);
+    let orphaned_objects = match state.media_store.list("").await {
+        Ok(listed) => {
+            let known = known_media_keys(pool).await?;
+            Some(listed.iter().filter(|key| !known.contains(*key)).count() as i64)
+        }
+        Err(_) => None,
+    };
+    Ok(AdminMediaSummary {
+        product_images_total: total,
+        product_images_stored: stored,
+        product_images_external: external,
+        product_images_primary: primary,
+        original_upload_bytes: bytes,
+        banner_images,
+        review_photos,
+        branding_images,
+        post_covers,
+        layout_images,
+        orphaned_objects,
+    })
+}
+
+/// The admin media list: product images across ALL
+/// stores — the moderation surface for imagery (a
+/// platform admin removes a policy-breaking photo here;
+/// the delete is audited). Wave 51 shipped a bare array
+/// of the newest 200; the admin media remake rebuilds
+/// it to the list canon: envelope + whole-library
+/// summary, fail-closed filters, escaped search over
+/// product title / filename / store, validated sorts,
+/// real pagination. The scope stays product images —
+/// the other media families have no rows to list (their
+/// references live on banner/review/store/post rows);
+/// the summary counts them so the page never claims
+/// the platform holds no images while they exist.
+pub async fn list_admin_media(
+    state: &AppState,
+    store: Option<&str>,
+    source: Option<&str>,
+    q: Option<&str>,
+    sort: Option<&str>,
+    page: Option<i64>,
+    limit: Option<i64>,
+) -> Result<AdminMediaList, ApiError> {
+    let pool = state.require_pool()?;
+    let filters = admin_media_filters(store, source, q, sort)?;
+    let (page, limit) = crate::products::clamp_pagination(page, limit);
+    let offset = (page - 1) * limit;
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM product_images pi \
+         JOIN products p ON p.id = pi.product_id \
+         JOIN stores s ON s.id = p.store_id \
+         WHERE ($1::text IS NULL OR s.slug = $1) \
+         AND ($2::boolean IS NULL OR (pi.storage_key IS NOT NULL) = $2) \
+         AND ($3::text IS NULL OR p.title ILIKE $3 ESCAPE '\\' \
+              OR pi.original_filename ILIKE $3 ESCAPE '\\' \
+              OR s.name ILIKE $3 ESCAPE '\\' OR s.slug ILIKE $3 ESCAPE '\\')",
+    )
+    .bind(&filters.store_slug)
+    .bind(filters.stored)
+    .bind(&filters.pattern)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("count admin media", e))?;
+    let rows: Vec<AdminMediaRow> = sqlx::query_as(&format!(
+        "SELECT {ADMIN_MEDIA_COLUMNS} \
+         FROM product_images pi \
+         JOIN products p ON p.id = pi.product_id \
+         JOIN stores s ON s.id = p.store_id \
+         WHERE ($1::text IS NULL OR s.slug = $1) \
+         AND ($2::boolean IS NULL OR (pi.storage_key IS NOT NULL) = $2) \
+         AND ($3::text IS NULL OR p.title ILIKE $3 ESCAPE '\\' \
+              OR pi.original_filename ILIKE $3 ESCAPE '\\' \
+              OR s.name ILIKE $3 ESCAPE '\\' OR s.slug ILIKE $3 ESCAPE '\\') \
+         ORDER BY {} LIMIT $4 OFFSET $5",
+        media_order_by(filters.sort)
+    ))
+    .bind(&filters.store_slug)
+    .bind(filters.stored)
+    .bind(&filters.pattern)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("list admin media", e))?;
+    let summary = admin_media_summary(state, pool).await?;
+    Ok(AdminMediaList {
+        items: rows.into_iter().map(AdminMediaItem::from).collect(),
+        total,
+        page,
+        limit,
+        summary,
+    })
+}
+
+/// The variant an image is pinned to, as the media
+/// detail names it (admin media remake): the admin
+/// product page's label recipe — `name`, plus the SKU
+/// when one is set.
+#[derive(Debug, Serialize)]
+pub struct AdminMediaVariantRef {
+    pub id: Uuid,
+    pub name: String,
+    pub sku: Option<String>,
+    pub is_active: bool,
+}
+
+/// Everything that references one product image, as the
+/// admin media detail shows it and as the delete guard
+/// judges it (admin media remake) — ONE computation for
+/// both, so the page's warning and the delete's refusal
+/// can never disagree. A product image's references are
+/// computed, not stored: no table FK-points at it; its
+/// product derives card/detail/cart/search imagery from
+/// it at read time.
+#[derive(Debug, Serialize)]
+pub struct AdminMediaReferences {
+    pub product_id: Uuid,
+    pub product_title: String,
+    pub product_status: String,
+    pub product_taken_down: bool,
+    pub store_id: Uuid,
+    pub store_slug: String,
+    pub store_name: String,
+    pub store_status: String,
+    pub variant: Option<AdminMediaVariantRef>,
+    /// How many images the product carries in total.
+    pub product_image_count: i64,
+    /// The usages that guard the delete: `primary`
+    /// (the product's primary image), `sole_image`
+    /// (the product's only image), `variant` (pinned
+    /// to a variant). Empty for a plain gallery image.
+    pub usages: Vec<String>,
+}
+
+/// The admin media detail (admin media remake): the
+/// list item plus its references and its audit history.
+/// The history is empty for every live image today —
+/// `media_delete` is the only action ever written
+/// against a `product_image` target, at the moment the
+/// image stops existing; the field is the canon detail
+/// shape, ready for any future media action.
+#[derive(Debug, Serialize)]
+pub struct AdminMediaDetail {
+    #[serde(flatten)]
+    pub item: AdminMediaItem,
+    pub references: AdminMediaReferences,
+    pub audit_entries: Vec<crate::audit::AdminAuditEntry>,
+}
+
+/// Load the reference context of one image row over
+/// any connection (the detail's pool connection, or
+/// the delete's transaction — the guard must judge
+/// the row as locked, not as last committed).
+async fn load_media_references(
+    conn: &mut sqlx::PgConnection,
+    row: &ProductImageRow,
+) -> Result<AdminMediaReferences, ApiError> {
+    #[derive(FromRow)]
+    struct MediaContextRow {
+        product_title: String,
+        product_status: String,
+        product_taken_down: bool,
+        store_id: Uuid,
+        store_slug: String,
+        store_name: String,
+        store_status: String,
+        product_image_count: i64,
+    }
+    let context: MediaContextRow = sqlx::query_as(
+        "SELECT p.title AS product_title, p.status AS product_status, \
+         (p.admin_hidden_at IS NOT NULL) AS product_taken_down, \
+         s.id AS store_id, s.slug AS store_slug, s.name AS store_name, \
+         s.status AS store_status, \
+         (SELECT COUNT(*)::bigint FROM product_images WHERE product_id = p.id) \
+             AS product_image_count \
+         FROM products p JOIN stores s ON s.id = p.store_id WHERE p.id = $1",
+    )
+    .bind(row.product_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| ApiError::internal("load media references", e))?;
+    let variant = match row.variant_id {
+        Some(variant_id) => {
+            #[derive(FromRow)]
+            struct VariantRow {
+                id: Uuid,
+                name: String,
+                sku: Option<String>,
+                is_active: bool,
+            }
+            let found: Option<VariantRow> = sqlx::query_as(
+                "SELECT id, name, sku, is_active FROM product_variants WHERE id = $1",
+            )
+            .bind(variant_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| ApiError::internal("load media variant reference", e))?;
+            found.map(|found| AdminMediaVariantRef {
+                id: found.id,
+                name: found.name,
+                sku: found.sku,
+                is_active: found.is_active,
+            })
+        }
+        None => None,
+    };
+    let mut usages: Vec<String> = Vec::new();
+    if row.is_primary {
+        usages.push("primary".to_string());
+    }
+    if context.product_image_count <= 1 {
+        usages.push("sole_image".to_string());
+    }
+    if row.variant_id.is_some() {
+        usages.push("variant".to_string());
+    }
+    Ok(AdminMediaReferences {
+        product_id: row.product_id,
+        product_title: context.product_title,
+        product_status: context.product_status,
+        product_taken_down: context.product_taken_down,
+        store_id: context.store_id,
+        store_slug: context.store_slug,
+        store_name: context.store_name,
+        store_status: context.store_status,
+        variant,
+        product_image_count: context.product_image_count,
+        usages,
+    })
+}
+
+/// Load one admin media item by id (the detail's row),
+/// or None when the image does not exist.
+async fn load_admin_media_item(
+    pool: &PgPool,
+    image_id: Uuid,
+) -> Result<Option<AdminMediaItem>, ApiError> {
+    let row: Option<AdminMediaRow> = sqlx::query_as(&format!(
+        "SELECT {ADMIN_MEDIA_COLUMNS} \
+         FROM product_images pi \
+         JOIN products p ON p.id = pi.product_id \
+         JOIN stores s ON s.id = p.store_id \
+         WHERE pi.id = $1"
+    ))
+    .bind(image_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::internal("load admin media item", e))?;
+    Ok(row.map(AdminMediaItem::from))
+}
+
+/// The admin media detail handler's service (admin
+/// media remake): item + references + audit history,
+/// 404 for an unknown image (the delete's own error).
+pub async fn get_admin_media(
+    pool: &PgPool,
+    image_id: Uuid,
+) -> Result<AdminMediaDetail, ApiError> {
+    let item = load_admin_media_item(pool, image_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("image not found"))?;
+    let row: Option<ProductImageRow> = sqlx::query_as(&format!(
+        "SELECT {IMAGE_COLUMNS} FROM product_images WHERE id = $1"
+    ))
+    .bind(image_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::internal("load image for admin detail", e))?;
+    let row = row.ok_or_else(|| ApiError::not_found("image not found"))?;
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| ApiError::internal("acquire for media detail", e))?;
+    let references = load_media_references(&mut *conn, &row).await?;
+    let audit_entries =
+        crate::audit::list_audit_for_target(pool, "product_image", &image_id.to_string(), 20)
+            .await?;
+    Ok(AdminMediaDetail {
+        item,
+        references,
+        audit_entries,
+    })
+}
+
+/// The human phrase for one delete-guard usage, for
+/// the refusal's prose (the machine tokens ride in
+/// the error's `details` and the detail view).
+fn media_usage_phrase(usage: &str) -> &'static str {
+    match usage {
+        "primary" => "the product's primary image",
+        "sole_image" => "the product's only image",
+        "variant" => "pinned to a product variant",
+        _ => "in use",
+    }
 }
 
 /// Delete one product image as a platform ADMIN (Wave 51
-/// extension — moderation): bypasses the seller access
-/// rule (the caller is the platform, already through
-/// `require_admin` in the handler), keeps the survivors'
-/// renormalise discipline, removes the objects, and
-/// writes the audit row in the same transaction as the
-/// delete — a moderation removal is always attributable.
+/// extension — moderation; rebuilt by the admin media
+/// remake): bypasses the seller access rule (the caller
+/// is the platform, already through `require_admin` in
+/// the handler), keeps the survivors' renormalise
+/// discipline, removes the objects, and writes the audit
+/// row in the same transaction as the delete — a
+/// moderation removal is always attributable.
+///
+/// The remake's canon, tiered by COMPUTED usage (there
+/// are no shared storage objects and no stored
+/// cross-references in this schema — each image's key
+/// is unique to its row, so the guard judges what the
+/// delete does to the product's imagery, not FK
+/// counts):
+///
+/// - the reason is REQUIRED (validated first, before
+///   any write): the delete is permanent, so the
+///   reason is its surviving public record — it rides
+///   the audit detail and the owner's notice;
+/// - a plain gallery image deletes as before;
+/// - an image that is the product's PRIMARY, its ONLY
+///   image, or pinned to a VARIANT is refused with a
+///   409 naming the usages (the category delete
+///   guard's shape, references in `details`) unless
+///   the admin passes `force` — a policy-breaking
+///   primary photo is exactly what this surface
+///   exists to remove, so the guard is a stated
+///   decision, never a dead end;
+/// - the audit detail is a full snapshot (the banner
+///   delete's bar: the row is gone afterwards, so the
+///   detail is the surviving record of WHAT was
+///   removed — key, URL, hash, filename, flags);
+/// - the store owner is told, in the same transaction
+///   (the takedown precedent): kind
+///   `product_image_removed`, reason quoted.
 pub async fn delete_admin_media(
     state: &AppState,
     admin: &AuthUser,
     image_id: Uuid,
+    reason: Option<&str>,
+    force: bool,
 ) -> Result<(), ApiError> {
+    let reason = domain::validate_media_delete_reason(reason.unwrap_or(""))
+        .map_err(ApiError::bad_request)?;
     let pool = state.require_pool()?;
     let mut tx = pool
         .begin()
@@ -1625,6 +2253,25 @@ pub async fn delete_admin_media(
     .await
     .map_err(|e| ApiError::internal("load image for admin delete", e))?;
     let row = row.ok_or_else(|| ApiError::not_found("image not found"))?;
+    let references = load_media_references(&mut *tx, &row).await?;
+    if !references.usages.is_empty() && !force {
+        let phrases: Vec<&'static str> = references
+            .usages
+            .iter()
+            .map(|usage| media_usage_phrase(usage))
+            .collect();
+        return Err(ApiError::conflict(format!(
+            "this image is {} — removing it changes the product's live storefront \
+             imagery; retry with force to remove it anyway — এই ছবিটি পণ্যের ব্যবহৃত \
+             ছবি — সরালে দোকানের পাতায় দেখানো ছবি বদলে যাবে; তবু সরাতে force দিয়ে \
+             আবার পাঠান",
+            phrases.join(", ")
+        ))
+        .with_details(serde_json::json!({
+            "kind": "media_in_use",
+            "references": references.usages,
+        })));
+    }
     sqlx::query("DELETE FROM product_images WHERE id = $1")
         .bind(image_id)
         .execute(&mut *tx)
@@ -1637,7 +2284,31 @@ pub async fn delete_admin_media(
         "media_delete",
         "product_image",
         Some(&image_id.to_string()),
-        Some(serde_json::json!({ "product_id": row.product_id.to_string() })),
+        Some(serde_json::json!({
+            "product_id": row.product_id.to_string(),
+            "store_id": references.store_id.to_string(),
+            "reason": reason,
+            "forced": force,
+            "references": references.usages,
+            "source": if row.external_url.is_some() { "external" } else { "upload" },
+            "storage_key": row.storage_key,
+            "external_url": row.external_url,
+            "content_hash": row.content_hash,
+            "original_filename": row.original_filename,
+            "is_primary": row.is_primary,
+            "variant_id": row.variant_id.map(|variant| variant.to_string()),
+            "size_bytes": row.size_bytes,
+        })),
+    )
+    .await?;
+    crate::notices::enqueue_product_status_notice(
+        &mut *tx,
+        references.store_id,
+        &references.store_name,
+        row.product_id,
+        &references.product_title,
+        domain::NOTIFICATION_PRODUCT_IMAGE_REMOVED,
+        Some(&reason),
     )
     .await?;
     tx.commit()
@@ -2073,27 +2744,73 @@ pub async fn attach_image_from_web_handler(
 
 #[derive(Deserialize)]
 pub struct AdminMediaQuery {
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
     /// Restrict the moderation list to one store, by slug.
     pub store: Option<String>,
+    /// `upload` | `external` (fail-closed in the service).
+    pub source: Option<String>,
+    /// Escaped substring search over product title,
+    /// original filename and store name/slug.
+    pub q: Option<String>,
+    /// Validated in the domain (`validate_media_list_sort`).
+    pub sort: Option<String>,
 }
 
 pub async fn list_admin_media_handler(
     State(state): State<AppState>,
     user: AuthUser,
     Query(query): Query<AdminMediaQuery>,
-) -> Result<Json<Vec<AdminMediaItem>>, ApiError> {
+) -> Result<Json<AdminMediaList>, ApiError> {
+    crate::admin::require_admin(&state, &user).await?;
+    Ok(Json(
+        list_admin_media(
+            &state,
+            query.store.as_deref(),
+            query.source.as_deref(),
+            query.q.as_deref(),
+            query.sort.as_deref(),
+            query.page,
+            query.limit,
+        )
+        .await?,
+    ))
+}
+
+pub async fn get_admin_media_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(image_id): Path<Uuid>,
+) -> Result<Json<AdminMediaDetail>, ApiError> {
     crate::admin::require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    Ok(Json(list_admin_media(pool, query.store.as_deref()).await?))
+    Ok(Json(get_admin_media(pool, image_id).await?))
+}
+
+/// The admin media delete's body (admin media remake):
+/// the reason is REQUIRED (validated in the service —
+/// an absent body is an absent reason, a 400, never a
+/// silent unreasoned delete); `force` is the stated
+/// override for an in-use image (primary / sole /
+/// variant-pinned).
+#[derive(Deserialize)]
+pub struct DeleteAdminMediaInput {
+    pub reason: Option<String>,
+    pub force: Option<bool>,
 }
 
 pub async fn delete_admin_media_handler(
     State(state): State<AppState>,
     user: AuthUser,
     Path(image_id): Path<Uuid>,
+    body: Option<Json<DeleteAdminMediaInput>>,
 ) -> Result<StatusCode, ApiError> {
     crate::admin::require_admin(&state, &user).await?;
-    delete_admin_media(&state, &user, image_id).await?;
+    let (reason, force) = match body {
+        Some(Json(input)) => (input.reason, input.force.unwrap_or(false)),
+        None => (None, false),
+    };
+    delete_admin_media(&state, &user, image_id, reason.as_deref(), force).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

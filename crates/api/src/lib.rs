@@ -2367,13 +2367,17 @@ pub fn build_app(state: AppState) -> Router {
         )
         // Wave 51 extension — admin media moderation: the
         // cross-store image list and the audited delete.
+        // Admin media remake: the canon list envelope, a
+        // detail read (item + references + audit history),
+        // and the reasoned, usage-guarded delete.
         .route(
             "/v1/admin/media",
             get(product_images::list_admin_media_handler),
         )
         .route(
             "/v1/admin/media/:image_id",
-            delete(product_images::delete_admin_media_handler),
+            delete(product_images::delete_admin_media_handler)
+                .get(product_images::get_admin_media_handler),
         )
         // Wave 59 extension — admin content moderation:
         // the cross-store page/post lists and the audited

@@ -401,17 +401,22 @@ async fn main() {
                 }
             };
         // Wave 51 extension: the media orphan reaper —
-        // objects no product_images / reviews / stores row
-        // accounts for (left by uploads that died between
-        // the object writes and the row insert) are
-        // deleted. Idempotent and conservative (an object
-        // dies only when the database positively does not
-        // name it), so it runs every cycle like the rest.
+        // objects no reference in the reaper's census
+        // accounts for (product images, banners, review
+        // photos, branding, post covers, storefront
+        // layout images — the census lives in
+        // `known_media_keys`, completed by the admin
+        // media remake) are deleted. Idempotent and
+        // conservative (an object dies only when the
+        // database positively does not name it, and the
+        // census is re-run once mid-pass so an upload
+        // landing during the pass is spared), so it runs
+        // every cycle like the rest.
         let media_counts = match api::product_images::reap_orphan_media(&state).await {
-            Ok(report) => (report.scanned, report.deleted),
+            Ok(report) => (report.scanned, report.deleted, report.failed),
             Err(error) => {
                 eprintln!("worker: media reaper failed: {}", error.message);
-                (0, 0)
+                (0, 0, 0)
             }
         };
         // The media library's size at this cycle (Wave 51
@@ -435,7 +440,7 @@ async fn main() {
              shipments checked={} advanced={} unchanged={} failed={} \
              subscriptions checked={} renewed={} expired={} \
              gift_card_reminders={} \
-             media scanned={} orphans_deleted={} \
+             media scanned={} orphans_deleted={} orphan_delete_failures={} \
              media_library images={} bytes={}",
             notify_counts.0,
             notify_counts.1,
@@ -452,6 +457,7 @@ async fn main() {
             gift_card_reminders,
             media_counts.0,
             media_counts.1,
+            media_counts.2,
             media_library.0,
             media_library.1,
         );

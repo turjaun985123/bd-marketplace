@@ -57,6 +57,7 @@ const ACTION_OPTIONS = [
   "content.restore",
   "content_post_status",
   "content_page_status",
+  "media_delete",
 ];
 
 /**

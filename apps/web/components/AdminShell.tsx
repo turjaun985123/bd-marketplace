@@ -109,6 +109,8 @@ export default function AdminShell({
         {" · "}
         <Link href="/admin/banners">ব্যানার</Link>
         {" · "}
+        <Link href="/admin/media">মিডিয়া</Link>
+        {" · "}
         <Link href="/admin/collections">কালেকশন</Link>
         {" · "}
         <Link href="/admin/categories">ক্যাটাগরি</Link>

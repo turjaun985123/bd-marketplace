@@ -191,6 +191,20 @@
 //!   vocabulary still lives in exactly one place, and
 //!   they are NOT renamed: the string is pinned by the
 //!   Wave 59 tests and by every row already written.
+//! - `media_delete` — target `product_image`, detail
+//!   `{product_id, store_id, reason, forced, references,
+//!   source, storage_key, external_url, content_hash,
+//!   original_filename, is_primary, variant_id,
+//!   size_bytes}` (admin media remake) —
+//!   `product_images::delete_admin_media`. The Wave 51
+//!   action predates the dotted family convention (its
+//!   detail was only `{product_id}`) and keeps its
+//!   legacy underscore string, the content rule: it is
+//!   pinned by the Wave 51 tests and by every row
+//!   already written. The remake's detail is a full
+//!   snapshot — the row and its objects are gone
+//!   afterwards, so the detail is the surviving record
+//!   of what was removed and why.
 //!
 //! What is NEVER logged: secrets of any kind (passwords do not
 //! exist here, but JWT secrets, gateway credentials, OTP codes

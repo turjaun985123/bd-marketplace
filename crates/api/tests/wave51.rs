@@ -1470,7 +1470,7 @@ async fn wave51_product_media_system() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "admin media list: {admin_media}");
-    let admin_items = admin_media.as_array().expect("admin media array");
+    let admin_items = admin_media["items"].as_array().expect("admin media array");
     assert!(!admin_items.is_empty(), "admin sees images");
     assert!(
         admin_items
@@ -1494,11 +1494,18 @@ async fn wave51_product_media_system() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "seller is not admin: {body}");
 
+    // Admin media remake: the delete now requires a
+    // reason, and this image is the other product's
+    // primary (its first image), so the usage guard
+    // needs the stated force override.
     let (status, _) = call(
         &app,
         Method::DELETE,
         &format!("/v1/admin/media/{other_image_id}"),
-        None,
+        Some(json!({
+            "reason": "wave51 moderation pin — policy-breaking photo",
+            "force": true
+        })),
         Some(&admin_token),
     )
     .await;
@@ -1847,7 +1854,7 @@ async fn wave51_product_media_system() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "filtered admin media: {filtered}");
-    let filtered_items = filtered.as_array().expect("filtered array");
+    let filtered_items = filtered["items"].as_array().expect("filtered array");
     assert!(!filtered_items.is_empty(), "the store has images");
     assert!(
         filtered_items
@@ -1864,7 +1871,7 @@ async fn wave51_product_media_system() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "unknown store filter: {empty}");
-    assert_eq!(empty.as_array().expect("empty array").len(), 0);
+    assert_eq!(empty["items"].as_array().expect("empty array").len(), 0);
 
     // 30. The import preview lifts a photo link out of
     // the post text into the draft.

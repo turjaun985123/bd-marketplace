@@ -252,6 +252,8 @@ function kindLabel(kind: string): string {
       return "পণ্য সরানো হয়েছে — Product taken down";
     case "product_restored":
       return "পণ্য ফেরত দেওয়া হয়েছে — Product restored";
+    case "product_image_removed":
+      return "পণ্যের ছবি সরানো হয়েছে — Product image removed";
     case "content_taken_down":
       return "কনটেন্ট সরানো হয়েছে — Content taken down";
     case "content_restored":

@@ -4679,6 +4679,28 @@ pub fn validate_content_restore_note(raw: &str) -> Result<String, &'static str> 
     Ok(trimmed.to_string())
 }
 
+/// Validate an admin's reason for removing one product
+/// image on the admin media surface (admin media
+/// remake). The reason is REQUIRED: a media delete is
+/// permanent — the row and its stored objects go — so
+/// the reason is the decision's surviving public
+/// record: it is written into the audit detail and
+/// quoted in the removal notice to the store owner.
+/// Blank is an error; the value is trimmed and may be
+/// at most [`MAX_TAKEDOWN_REASON_CHARS`] characters,
+/// counted in Unicode characters. Mirrors
+/// [`validate_product_takedown_reason`].
+pub fn validate_media_delete_reason(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("ছবি সরানোর কারণ আবশ্যক (a media removal reason is required)");
+    }
+    if trimmed.chars().count() > MAX_TAKEDOWN_REASON_CHARS {
+        return Err("ছবি সরানোর কারণ সর্বোচ্চ ৫০০ অক্ষরের হতে হবে (media removal reason must be at most 500 characters)");
+    }
+    Ok(trimmed.to_string())
+}
+
 /// The `platform_settings` key for the KYC payout gate
 /// (Wave 21). When the row holds `on`, a store must hold at
 /// least the `basic` verification tier before it can request
@@ -5019,6 +5041,18 @@ pub const NOTIFICATION_PRODUCT_TAKEN_DOWN: &str = "product_taken_down";
 /// note itself does not ride along (it is recorded in
 /// the audit detail, not broadcast to the seller).
 pub const NOTIFICATION_PRODUCT_RESTORED: &str = "product_restored";
+/// Admin media remake: ONE image of a store's product
+/// was removed by an admin — the moderation delete on
+/// the admin media surface. Unlike
+/// [`NOTIFICATION_PRODUCT_TAKEN_DOWN`] this removal is
+/// PERMANENT and its subject is the image only: the
+/// body must say the image is gone for good, carry the
+/// admin's reason via [`NotificationVars::note`]
+/// (truncated for SMS — the full reason stands in the
+/// audit detail), and must never imply the product
+/// itself was removed: the listing, its status and its
+/// remaining images all survive.
+pub const NOTIFICATION_PRODUCT_IMAGE_REMOVED: &str = "product_image_removed";
 /// Admin content remake: one store page or blog post was
 /// taken down by an admin (the platform-level removal
 /// flag, migration 0083). The body says TEMPORARY
@@ -5423,6 +5457,26 @@ pub fn render_body(kind: &str, vars: &NotificationVars) -> String {
             let product = vars.product_title.as_str();
             format!(
                 "BD Marketplace: আপনার স্টোর {store}-এর পণ্য '{product}'-এর উপর থেকে প্ল্যাটফর্মের অপসারণ তুলে নেওয়া হয়েছে।"
+            )
+        }
+        NOTIFICATION_PRODUCT_IMAGE_REMOVED => {
+            // The image is PERMANENTLY gone (the delete
+            // removes the row and its stored objects) —
+            // the wording says so plainly, carries the
+            // admin's reason truncated like the takedown
+            // bodies, and is explicit that the PRODUCT
+            // was not removed: only this one image. The
+            // full reason stands in the audit detail.
+            let product = vars.product_title.as_str();
+            let reason = if vars.note.is_empty() {
+                String::new()
+            } else {
+                let note: String = vars.note.chars().take(120).collect();
+                let ellipsis = if vars.note.chars().count() > 120 { "…" } else { "" };
+                format!(" কারণ: {note}{ellipsis}।")
+            };
+            format!(
+                "BD Marketplace: আপনার স্টোর {store}-এর পণ্য '{product}'-এর একটি ছবি প্ল্যাটফর্ম স্থায়ীভাবে সরিয়ে দিয়েছে।{reason} পণ্যটি সরানো হয়নি — শুধু ওই ছবিটিই গেছে।"
             )
         }
         NOTIFICATION_CONTENT_TAKEN_DOWN => {
@@ -7029,6 +7083,39 @@ pub fn validate_content_list_sort(sort: Option<&str>) -> Result<ContentSort, &'s
             "sort must be one of: recently_updated, least_recently_updated, \
              newest, oldest, title_asc, title_desc",
         ),
+    }
+}
+
+/// The admin media queue's sort orders (admin media
+/// remake). `Newest` is the pre-remake behaviour and
+/// the default (product_images has no `updated_at`, so
+/// the content queue's recently-updated default has no
+/// analogue here). `Largest`/`Smallest` order by the
+/// recorded original-upload size — the cleanup view;
+/// external images carry no size and sort last either
+/// way. The API layer maps each variant to a fixed
+/// ORDER BY fragment — user input never reaches the
+/// SQL text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaSort {
+    Newest,
+    Oldest,
+    Largest,
+    Smallest,
+}
+
+/// Validate an admin media-list `sort` parameter
+/// (admin media remake): absent means
+/// [`MediaSort::Newest`]; an unknown value is an error
+/// naming the allowed set, in the style of
+/// [`validate_content_list_sort`].
+pub fn validate_media_list_sort(sort: Option<&str>) -> Result<MediaSort, &'static str> {
+    match sort {
+        None | Some("newest") => Ok(MediaSort::Newest),
+        Some("oldest") => Ok(MediaSort::Oldest),
+        Some("largest") => Ok(MediaSort::Largest),
+        Some("smallest") => Ok(MediaSort::Smallest),
+        Some(_) => Err("sort must be one of: newest, oldest, largest, smallest"),
     }
 }
 
@@ -14235,6 +14322,46 @@ mod tests {
         assert!(restored.contains("অপসারণ তুলে নেওয়া হয়েছে"), "{restored}");
         assert!(restored.contains("নকল ঘড়ি"), "{restored}");
         assert!(!restored.contains("বিক্রি করতে পারবেন"), "{restored}");
+    }
+
+    #[test]
+    fn product_image_removed_notification_body_is_honest() {
+        let vars = NotificationVars {
+            store_name: "ঢাকা ফ্যাশন".to_string(),
+            product_title: "নকল ঘড়ি".to_string(),
+            note: "অন্য ব্র্যান্ডের ছবি ব্যবহার করা হয়েছে".to_string(),
+            ..NotificationVars::default()
+        };
+        let body = render_body(NOTIFICATION_PRODUCT_IMAGE_REMOVED, &vars);
+        // Permanent, names the product, carries the
+        // reason — and says the PRODUCT survives: only
+        // the image is gone. Never the takedown wording
+        // (temporary) for an irreversible delete.
+        assert!(body.contains("স্থায়ীভাবে সরিয়ে দিয়েছে"), "{body}");
+        assert!(body.contains("নকল ঘড়ি"), "{body}");
+        assert!(body.contains("অন্য ব্র্যান্ডের ছবি ব্যবহার করা হয়েছে"), "{body}");
+        assert!(body.contains("পণ্যটি সরানো হয়নি"), "{body}");
+        assert!(!body.contains("সাময়িকভাবে"), "{body}");
+    }
+
+    #[test]
+    fn media_list_sort_and_delete_reason_validation() {
+        assert_eq!(validate_media_list_sort(None).unwrap(), MediaSort::Newest);
+        assert_eq!(
+            validate_media_list_sort(Some("largest")).unwrap(),
+            MediaSort::Largest
+        );
+        assert_eq!(
+            validate_media_list_sort(Some("random")).unwrap_err(),
+            "sort must be one of: newest, oldest, largest, smallest"
+        );
+        assert!(validate_media_delete_reason("   ").is_err());
+        assert_eq!(
+            validate_media_delete_reason("  নকল ছবি  ").unwrap(),
+            "নকল ছবি"
+        );
+        assert!(validate_media_delete_reason(&"x".repeat(501)).is_err());
+        assert!(validate_media_delete_reason(&"x".repeat(500)).is_ok());
     }
 
     #[test]
