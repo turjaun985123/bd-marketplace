@@ -207,7 +207,7 @@ async fn public_feed(app: &Router) -> Value {
 }
 
 /// The product ids of one feed section, in feed order.
-fn section_ids(feed: &Value, section: &str) -> Vec<&str> {
+fn section_ids<'a>(feed: &'a Value, section: &str) -> Vec<&'a str> {
     feed[section]
         .as_array()
         .expect("feed section is an array")
