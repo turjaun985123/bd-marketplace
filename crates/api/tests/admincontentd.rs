@@ -184,7 +184,7 @@ async fn create_post(
             "slug": slug,
             "title": format!("পোস্ট {slug}"),
             "body": "গল্পের লেখা।",
-            "tags": ["গল্প"],
+            "tags": ["golpo"],
             "status": "published",
             "published_at": published_at
         })),
