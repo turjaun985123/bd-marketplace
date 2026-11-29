@@ -231,7 +231,7 @@ async fn adminimportsb_detail_masking_and_takedown_seal() {
     let sheet = [
         HEADER.to_string(),
         row(["B-1", "Good Widget", "", "", "10000", "", "1", "", "active", "", "", ""]),
-        row(["B-2", "Phone Price Widget", "", "", "01712345678", "", "1", "", "active", "", "", ""]),
+        row(["B-2", "Phone Price Widget", "", "", "call-01712345678", "", "1", "", "active", "", "", ""]),
     ]
     .join("\n");
     let (status, report) = call_csv(
