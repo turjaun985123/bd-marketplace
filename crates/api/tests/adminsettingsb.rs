@@ -209,7 +209,7 @@ async fn issue_card(app: &Router, token: &str) -> String {
 /// The issued card's validity span in days, from the stored row.
 async fn card_validity_days(pool: &PgPool, card_id: &str) -> f64 {
     sqlx::query_scalar::<_, f64>(
-        "SELECT EXTRACT(EPOCH FROM (expires_at - created_at)) / 86400.0 \
+        "SELECT (EXTRACT(EPOCH FROM (expires_at - created_at)) / 86400.0)::float8 \
          FROM gift_cards WHERE id = $1::uuid",
     )
     .bind(card_id)
