@@ -10860,7 +10860,7 @@ pub fn validate_storefront_layout(
         let style = match &section.style {
             Some(style) if known => validate_section_style(style)
                 .map_err(|message| format!("{prefix}: {message}"))?,
-            other => other.cloned(),
+            other => other.clone(),
         };
         normalised_sections.push(StorefrontSection {
             id: section.id.trim().to_string(),
