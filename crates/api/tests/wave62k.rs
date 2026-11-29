@@ -35,6 +35,14 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+const PNG_4X4: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+    0, 0, 0, 4, 0, 0, 0, 4, 8, 2, 0, 0, 0, 38, 147, 9,
+    41, 0, 0, 0, 16, 73, 68, 65, 84, 120, 218, 99, 56, 33, 39, 7,
+    71, 12, 196, 113, 0, 177, 99, 16, 65, 211, 74, 204, 13, 0, 0, 0,
+    0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
 const PNG_700X60: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
     0, 0, 2, 188, 0, 0, 0, 60, 8, 2, 0, 0, 0, 11, 247, 254,
@@ -298,7 +306,7 @@ async fn put_layout(app: &Router, token: &str, document: Value) -> (StatusCode, 
 
 /// Upload one product image; returns its relative
 /// `/media/…` URL.
-async fn upload_image(app: &Router, token: &str, product_id: &str) -> String {
+async fn upload_image(app: &Router, token: &str, product_id: &str, data: &[u8]) -> String {
     let (status, uploaded) = call_multipart(
         app,
         &format!("/v1/seller/products/{product_id}/images"),
@@ -307,7 +315,7 @@ async fn upload_image(app: &Router, token: &str, product_id: &str) -> String {
             name: "file",
             filename: Some("photo.png"),
             content_type: Some("image/png"),
-            data: PNG_700X60,
+            data,
         }],
     )
     .await;
@@ -332,8 +340,8 @@ async fn wave62_reaper_protects_gallery_and_poster_references() {
     // images (an upload always is), so detach them from
     // the product afterwards — from then on, only the
     // layout references them.
-    let gallery_url = upload_image(&app, &seller, &product_id).await;
-    let poster_url = upload_image(&app, &seller, &product_id).await;
+    let gallery_url = upload_image(&app, &seller, &product_id, PNG_700X60).await;
+    let poster_url = upload_image(&app, &seller, &product_id, PNG_4X4).await;
     assert_ne!(gallery_url, poster_url, "distinct uploads");
     sqlx::query("DELETE FROM product_images WHERE product_id = $1")
         .bind(Uuid::parse_str(&product_id).expect("product uuid"))
