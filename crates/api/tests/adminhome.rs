@@ -414,7 +414,7 @@ async fn adminhome_gates_agreement_cap_and_lookahead() {
         "/v1/admin/banners",
         Some(json!({
             "title": "Future Banner",
-            "position": 99,
+            "position": 0,
             "starts_at": rfc3339_from_unix(t0 + 86_400),
             "ends_at": rfc3339_from_unix(t0 + 90_000)
         })),
