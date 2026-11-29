@@ -4295,13 +4295,8 @@ pub async fn update_settings(
             "{key} must be between 1 and 720 — এই সীমা ১ থেকে ৭২০ ঘণ্টার মধ্যে হতে হবে"
         )
     };
-    let numeric: [(
-        &str,
-        Option<i64>,
-        i64,
-        fn(i64) -> bool,
-        String,
-    ); 20] = [
+    type NumericSettingRow = (&'static str, Option<i64>, i64, fn(i64) -> bool, String);
+    let numeric: [NumericSettingRow; 20] = [
         (
             COMMISSION_BPS_KEY,
             input.commission_bps,
@@ -4464,15 +4459,16 @@ pub async fn update_settings(
     }
     // The delivery ranges validate through their domain
     // rule (its errors are already bilingual).
-    for range in [
+    for (min_days, max_days) in [
         input.delivery_days_inside_dhaka,
         input.delivery_days_dhaka_suburb,
         input.delivery_days_outside_dhaka,
-    ] {
-        if let Some((min_days, max_days)) = range {
-            domain::validate_delivery_day_range(min_days, max_days)
-                .map_err(ApiError::bad_request)?;
-        }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        domain::validate_delivery_day_range(min_days, max_days)
+            .map_err(ApiError::bad_request)?;
     }
 
     let mut changed_keys: Vec<&str> = Vec::new();
