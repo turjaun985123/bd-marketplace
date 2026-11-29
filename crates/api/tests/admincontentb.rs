@@ -91,7 +91,7 @@ async fn call_text(
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("body reads");
-    (status, String::from_utf8(bytes).expect("feed is utf-8"))
+    (status, String::from_utf8(bytes.to_vec()).expect("feed is utf-8"))
 }
 
 /// Full dev-mode OTP login for a phone number; returns the JWT.
