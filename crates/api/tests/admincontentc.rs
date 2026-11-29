@@ -408,7 +408,7 @@ async fn admincontentc_pages_lists_and_scheduling() {
     let (status, body) = call(
         &app,
         Method::GET,
-        "/v1/admin/content/posts?q=%E0%A6%96%E0%A6%BE%E0%A6%9F%E0%A6%BF",
+        "/v1/admin/content/posts?q=%E0%A6%96%E0%A6%BE%E0%A6%81%E0%A6%9F%E0%A6%BF",
         None,
         Some(&admin),
     )
