@@ -4421,6 +4421,45 @@ pub fn validate_view_reason(raw: &str) -> Result<String, &'static str> {
     Ok(trimmed.to_string())
 }
 
+/// Validate the stated reason for an admin reading one
+/// notification's stored body (admin notifications
+/// remake). The rules are [`validate_view_reason`]'s —
+/// trimmed, required, at least
+/// [`MIN_VIEW_REASON_CHARS`] and at most
+/// [`MAX_VIEW_REASON_CHARS`] characters, and never
+/// carrying a run of 10+ digits (ASCII or Bengali): a
+/// reason is an accountability record, not a channel for
+/// copying a phone number or reference into the audit
+/// log. A sibling validator rather than a reuse because
+/// the NID validator's messages name the NID; the rules
+/// are pinned to move together.
+pub fn validate_body_view_reason(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("বার্তার মূল লেখা দেখার কারণ আবশ্যক (a reason for viewing the message body is required)");
+    }
+    let len = trimmed.chars().count();
+    if len < MIN_VIEW_REASON_CHARS {
+        return Err("কারণটি খুবই ছোট — আরেকটু বিস্তারিত লিখুন (the reason is too short to be auditable)");
+    }
+    if len > MAX_VIEW_REASON_CHARS {
+        return Err("কারণ সর্বোচ্চ ৫০০ অক্ষরের হতে হবে (reason must be at most 500 characters)");
+    }
+    let converted = bn_to_en_digits(trimmed);
+    let mut run = 0usize;
+    for c in converted.chars() {
+        if c.is_ascii_digit() {
+            run += 1;
+            if run >= 10 {
+                return Err("কারণে কোনো ফোন নম্বর বা দীর্ঘ নম্বর লেখা যাবে না (the reason must not contain a phone number or other long number)");
+            }
+        } else if c != ' ' && c != '-' {
+            run = 0;
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Maximum length of a trade license number, in characters.
 pub const MAX_TRADE_LICENSE_CHARS: usize = 40;
 
@@ -5178,6 +5217,109 @@ pub const NOTIFICATION_GIFT_CARD_ADJUSTED: &str = "gift_card_adjusted";
 /// stand — and the template claims nothing else.
 pub const NOTIFICATION_FLASH_SALE_UPDATE: &str = "flash_sale_update";
 
+/// A platform announcement composed by an admin (admin
+/// notifications remake): the one kind that is not bound
+/// to a state change. The announcement text itself rides
+/// in [`NotificationVars::note`] — the template prints it
+/// verbatim after the announcement marker, so no new var
+/// was needed. The text is validated by
+/// [`validate_platform_announcement`] before it is
+/// queued; the body is rendered once and fanned out to
+/// every recipient in the chosen audience, exactly like
+/// every other kind (queued is never claimed as sent —
+/// the worker's write-back is the only `sent`).
+pub const NOTIFICATION_PLATFORM_ANNOUNCEMENT: &str = "platform_announcement";
+
+/// The notification kind registry (admin notifications
+/// remake): every kind's stored value with its bilingual
+/// reader-facing labels, in ONE place. Before this list
+/// the vocabulary lived only as the constants above plus
+/// hand-copied string literals in the web inbox's label
+/// switch — which is exactly how the gift-card trio
+/// shipped without labels. The admin notifications view
+/// takes its kind filter and labels from here (through
+/// the API), and a domain unit test pins that every
+/// `NOTIFICATION_*` constant above appears here exactly
+/// once. An unknown kind (a future wave's, or a row
+/// written before a rename) is NOT an error anywhere:
+/// enqueue/render keep their generic fallback, and the
+/// admin view falls back to the raw value as its label.
+pub const NOTIFICATION_KINDS: &[(&str, &str, &str)] = &[
+    ("order_placed", "অর্ডার", "Order"),
+    ("sub_order_shipped", "পাঠানো হয়েছে", "Shipped"),
+    ("sub_order_delivered", "ডেলিভারি", "Delivered"),
+    ("sub_order_cancelled", "বাতিল", "Cancelled"),
+    ("sub_order_returned", "রিটার্ন", "Returned"),
+    ("payout_paid", "পে-আউট পরিশোধিত", "Payout paid"),
+    ("payout_approved", "পে-আউট অনুমোদিত", "Payout approved"),
+    ("payout_rejected", "পে-আউট প্রত্যাখ্যাত", "Payout rejected"),
+    ("verification_approved", "যাচাইকরণ অনুমোদিত", "Verification approved"),
+    ("verification_rejected", "যাচাইকরণ প্রত্যাখ্যাত", "Verification rejected"),
+    ("return_update", "রিটার্ন আপডেট", "Return update"),
+    ("return_refund_done", "রিফান্ড সম্পন্ন", "Refund completed"),
+    ("store_new_product", "নতুন পণ্য", "New product"),
+    ("store_new_post", "নতুন পোস্ট", "New post"),
+    ("store_flash_sale", "ফ্ল্যাশ সেল", "Flash sale"),
+    ("flash_sale_update", "ফ্ল্যাশ সেল আপডেট", "Flash sale update"),
+    ("gift_card_expiring", "গিফট কার্ডের মেয়াদ", "Gift card expiring"),
+    ("gift_card_disabled", "গিফট কার্ড বন্ধ", "Gift card disabled"),
+    ("gift_card_enabled", "গিফট কার্ড চালু", "Gift card enabled"),
+    ("gift_card_adjusted", "গিফট কার্ড সমন্বয়", "Gift card adjusted"),
+    ("store_suspended", "স্টোর স্থগিত", "Store suspended"),
+    ("store_reactivated", "স্টোর চালু", "Store reactivated"),
+    ("product_taken_down", "পণ্য সরানো হয়েছে", "Product taken down"),
+    ("product_restored", "পণ্য ফেরত দেওয়া হয়েছে", "Product restored"),
+    ("product_image_removed", "পণ্যের ছবি সরানো হয়েছে", "Product image removed"),
+    ("content_taken_down", "কনটেন্ট সরানো হয়েছে", "Content taken down"),
+    ("content_restored", "কনটেন্ট ফেরত দেওয়া হয়েছে", "Content restored"),
+    ("coupon_deactivated", "কুপন বন্ধ", "Coupon deactivated"),
+    ("coupon_reactivated", "কুপন চালু", "Coupon reactivated"),
+    ("platform_announcement", "প্ল্যাটফর্ম ঘোষণা", "Platform announcement"),
+];
+
+/// Whether `kind` is a registered notification kind
+/// (admin notifications remake): the admin list's kind
+/// filter validates against the registry, so a typo'd
+/// filter is a 400 rather than a silent empty page.
+pub fn is_notification_kind(kind: &str) -> bool {
+    NOTIFICATION_KINDS.iter().any(|(value, _, _)| *value == kind)
+}
+
+/// The bilingual labels for one kind from the registry,
+/// or `None` for an unregistered (future/legacy) kind —
+/// callers fall back to the raw value, never to a guess.
+pub fn notification_kind_labels(kind: &str) -> Option<(&'static str, &'static str)> {
+    NOTIFICATION_KINDS
+        .iter()
+        .find(|(value, _, _)| *value == kind)
+        .map(|(_, bn, en)| (*bn, *en))
+}
+
+/// Maximum length of a platform announcement, in
+/// characters (admin notifications remake). An
+/// announcement body is an SMS: 480 characters is a few
+/// segments — long enough for a real notice (a holiday
+/// closure, a delivery disruption), short enough that a
+/// paste of a whole page is refused rather than blasted.
+pub const MAX_PLATFORM_ANNOUNCEMENT_CHARS: usize = 480;
+
+/// Validate a platform announcement's text (admin
+/// notifications remake): trimmed, required, at most
+/// [`MAX_PLATFORM_ANNOUNCEMENT_CHARS`] characters,
+/// counted in Unicode characters. Returns the trimmed
+/// text the body is rendered from and the audit row
+/// records.
+pub fn validate_platform_announcement(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("ঘোষণার লেখা আবশ্যক (announcement text is required)");
+    }
+    if trimmed.chars().count() > MAX_PLATFORM_ANNOUNCEMENT_CHARS {
+        return Err("ঘোষণা সর্বোচ্চ ৪৮০ অক্ষরের হতে হবে (announcement must be at most 480 characters)");
+    }
+    Ok(trimmed.to_string())
+}
+
 /// The values a notification template renders (Wave 29).
 /// Every field is optional in effect: a kind uses the fields
 /// it names and ignores the rest, so one struct serves all
@@ -5670,6 +5812,19 @@ pub fn render_body(kind: &str, vars: &NotificationVars) -> String {
                     "BD Marketplace: প্ল্যাটফর্ম \"{}\" ফ্ল্যাশ সেলে আপনার স্টোর {store}-এর পণ্য \"{}\"-এর শর্ত বদলেছে।{note}",
                     vars.sale_title, vars.product_title
                 )
+            }
+        }
+        NOTIFICATION_PLATFORM_ANNOUNCEMENT => {
+            // The announcement text IS the message (admin
+            // notifications remake): it is printed verbatim
+            // after the announcement marker. The API
+            // validates it non-empty before enqueue; an
+            // empty note (a hand-written row) still renders
+            // a body — the generic line below.
+            if vars.note.is_empty() {
+                "BD Marketplace: প্ল্যাটফর্মের একটি ঘোষণা আছে।".to_string()
+            } else {
+                format!("BD Marketplace: ঘোষণা — {}", vars.note)
             }
         }
         _ => format!("BD Marketplace: অর্ডার #{short} সম্পর্কে একটি আপডেট আছে।"),
@@ -7116,6 +7271,40 @@ pub fn validate_media_list_sort(sort: Option<&str>) -> Result<MediaSort, &'stati
         Some("largest") => Ok(MediaSort::Largest),
         Some("smallest") => Ok(MediaSort::Smallest),
         Some(_) => Err("sort must be one of: newest, oldest, largest, smallest"),
+    }
+}
+
+/// Sort orders for the admin notifications list (admin
+/// notifications remake). `Newest` is the pre-remake
+/// behaviour and the default. `MostAttempts` is the
+/// failure-triage view (rows that burned the most
+/// delivery attempts first); `RecentlySent` puts the
+/// most recent successful deliveries first, unsent rows
+/// last. The API layer maps each variant to a fixed
+/// ORDER BY fragment with an id tiebreaker — user input
+/// never reaches the SQL text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationSort {
+    Newest,
+    Oldest,
+    MostAttempts,
+    RecentlySent,
+}
+
+/// Validate an admin notifications-list `sort` parameter
+/// (admin notifications remake): absent means
+/// [`NotificationSort::Newest`]; an unknown value is an
+/// error naming the allowed set, in the style of
+/// [`validate_media_list_sort`].
+pub fn validate_notification_list_sort(
+    sort: Option<&str>,
+) -> Result<NotificationSort, &'static str> {
+    match sort {
+        None | Some("newest") => Ok(NotificationSort::Newest),
+        Some("oldest") => Ok(NotificationSort::Oldest),
+        Some("most_attempts") => Ok(NotificationSort::MostAttempts),
+        Some("recently_sent") => Ok(NotificationSort::RecentlySent),
+        Some(_) => Err("sort must be one of: newest, oldest, most_attempts, recently_sent"),
     }
 }
 
@@ -14679,6 +14868,106 @@ mod tests {
         assert_eq!(format_taka(1_050), "৳10.50");
         assert_eq!(format_taka(99), "৳0.99");
         assert_eq!(format_taka(-150), "-৳1.50");
+    }
+
+    #[test]
+    fn notification_kind_registry_covers_every_kind_constant() {
+        // The registry is the admin view's filter/label
+        // source: every kind constant must appear exactly
+        // once, or the drift this list exists to end is
+        // back (the gift-card trio shipped unlabelled).
+        let constants = [
+            NOTIFICATION_ORDER_PLACED,
+            NOTIFICATION_SUB_ORDER_SHIPPED,
+            NOTIFICATION_SUB_ORDER_DELIVERED,
+            NOTIFICATION_SUB_ORDER_CANCELLED,
+            NOTIFICATION_SUB_ORDER_RETURNED,
+            NOTIFICATION_PAYOUT_PAID,
+            NOTIFICATION_PAYOUT_APPROVED,
+            NOTIFICATION_PAYOUT_REJECTED,
+            NOTIFICATION_VERIFICATION_APPROVED,
+            NOTIFICATION_VERIFICATION_REJECTED,
+            NOTIFICATION_STORE_SUSPENDED,
+            NOTIFICATION_STORE_REACTIVATED,
+            NOTIFICATION_PRODUCT_TAKEN_DOWN,
+            NOTIFICATION_PRODUCT_RESTORED,
+            NOTIFICATION_PRODUCT_IMAGE_REMOVED,
+            NOTIFICATION_CONTENT_TAKEN_DOWN,
+            NOTIFICATION_CONTENT_RESTORED,
+            NOTIFICATION_COUPON_DEACTIVATED,
+            NOTIFICATION_COUPON_REACTIVATED,
+            NOTIFICATION_RETURN_UPDATE,
+            NOTIFICATION_RETURN_REFUND_DONE,
+            NOTIFICATION_STORE_NEW_PRODUCT,
+            NOTIFICATION_STORE_FLASH_SALE,
+            NOTIFICATION_STORE_NEW_POST,
+            NOTIFICATION_GIFT_CARD_EXPIRING,
+            NOTIFICATION_GIFT_CARD_DISABLED,
+            NOTIFICATION_GIFT_CARD_ENABLED,
+            NOTIFICATION_GIFT_CARD_ADJUSTED,
+            NOTIFICATION_FLASH_SALE_UPDATE,
+            NOTIFICATION_PLATFORM_ANNOUNCEMENT,
+        ];
+        assert_eq!(NOTIFICATION_KINDS.len(), constants.len());
+        for constant in constants {
+            assert!(is_notification_kind(constant), "registry misses {constant}");
+            let (bn, en) = notification_kind_labels(constant).expect("labels");
+            assert!(!bn.is_empty() && !en.is_empty(), "labels for {constant}");
+            assert_eq!(
+                NOTIFICATION_KINDS
+                    .iter()
+                    .filter(|(value, _, _)| *value == constant)
+                    .count(),
+                1,
+                "registry lists {constant} once"
+            );
+            // Every registered kind renders a non-empty
+            // body from empty vars — no arm may panic or
+            // blank out on missing data.
+            let body = render_body(constant, &NotificationVars::default());
+            assert!(!body.is_empty(), "body for {constant}");
+        }
+        assert!(!is_notification_kind("some_future_kind"));
+        assert!(notification_kind_labels("some_future_kind").is_none());
+    }
+
+    #[test]
+    fn platform_announcement_renders_its_text_and_validates() {
+        let vars = NotificationVars {
+            note: "ঈদের ছুটিতে ডেলিভারি বন্ধ থাকবে।".to_string(),
+            ..Default::default()
+        };
+        let body = render_body(NOTIFICATION_PLATFORM_ANNOUNCEMENT, &vars);
+        assert!(body.contains("ঘোষণা"), "body: {body}");
+        assert!(body.contains("ঈদের ছুটিতে ডেলিভারি বন্ধ থাকবে।"), "body: {body}");
+        // An empty note still renders a body.
+        let body = render_body(NOTIFICATION_PLATFORM_ANNOUNCEMENT, &NotificationVars::default());
+        assert!(!body.is_empty());
+
+        assert!(validate_platform_announcement("").is_err());
+        assert!(validate_platform_announcement("   ").is_err());
+        assert_eq!(
+            validate_platform_announcement("  ঘোষণা  ").expect("valid"),
+            "ঘোষণা"
+        );
+        let longest_ok = "a".repeat(MAX_PLATFORM_ANNOUNCEMENT_CHARS);
+        assert!(validate_platform_announcement(&longest_ok).is_ok());
+        let too_long = "a".repeat(MAX_PLATFORM_ANNOUNCEMENT_CHARS + 1);
+        assert!(validate_platform_announcement(&too_long).is_err());
+
+        assert!(validate_notification_list_sort(None).is_ok());
+        assert_eq!(
+            validate_notification_list_sort(Some("most_attempts")).expect("sort"),
+            NotificationSort::MostAttempts
+        );
+        assert!(validate_notification_list_sort(Some("bogus")).is_err());
+
+        // The body-view reason follows the NID reveal's
+        // rules with its own wording.
+        assert!(validate_body_view_reason("").is_err());
+        assert!(validate_body_view_reason("ab").is_err());
+        assert!(validate_body_view_reason("ক্রেতা অভিযোগ করেছেন, মূল লেখা যাচাই দরকার").is_ok());
+        assert!(validate_body_view_reason("call 01712345678 about it").is_err());
     }
 
     #[test]

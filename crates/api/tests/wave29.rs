@@ -443,10 +443,10 @@ async fn wave29_notification_outbox_flow() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "admin notifications: {view}");
-    assert_eq!(view["counts"]["pending"], 9, "view: {view}");
-    assert_eq!(view["counts"]["sending"], 0);
-    assert_eq!(view["counts"]["sent"], 0);
-    assert_eq!(view["counts"]["failed"], 0);
+    assert_eq!(view["summary"]["pending"], 9, "view: {view}");
+    assert_eq!(view["summary"]["sending"], 0);
+    assert_eq!(view["summary"]["sent"], 0);
+    assert_eq!(view["summary"]["failed"], 0);
     assert_eq!(view["items"].as_array().map(Vec::len), Some(9));
     let first_phone = view["items"][0]["phone_masked"]
         .as_str()
@@ -467,7 +467,7 @@ async fn wave29_notification_outbox_flow() {
     .await;
     assert_eq!(status, StatusCode::OK, "filtered view: {view}");
     assert_eq!(view["items"].as_array().map(Vec::len), Some(0));
-    assert_eq!(view["counts"]["pending"], 9, "counts stay global: {view}");
+    assert_eq!(view["summary"]["pending"], 9, "counts stay global: {view}");
 
     let (status, body) = call(
         &app,

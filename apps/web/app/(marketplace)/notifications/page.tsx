@@ -244,6 +244,14 @@ function kindLabel(kind: string): string {
       return "ফ্ল্যাশ সেল আপডেট — Flash sale update";
     case "gift_card_expiring":
       return "গিফট কার্ডের মেয়াদ — Gift card expiring";
+    case "gift_card_disabled":
+      return "গিফট কার্ড বন্ধ — Gift card disabled";
+    case "gift_card_enabled":
+      return "গিফট কার্ড চালু — Gift card enabled";
+    case "gift_card_adjusted":
+      return "গিফট কার্ড সমন্বয় — Gift card adjusted";
+    case "platform_announcement":
+      return "প্ল্যাটফর্ম ঘোষণা — Platform announcement";
     case "store_suspended":
       return "স্টোর স্থগিত — Store suspended";
     case "store_reactivated":

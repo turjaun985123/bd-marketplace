@@ -58,6 +58,9 @@ const ACTION_OPTIONS = [
   "content_post_status",
   "content_page_status",
   "media_delete",
+  "notification.view_body",
+  "notification.retry",
+  "notification.broadcast",
 ];
 
 /**

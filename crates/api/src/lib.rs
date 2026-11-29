@@ -2151,10 +2151,28 @@ pub fn build_app(state: AppState) -> Router {
         // Wave 29 — the admin notifications view: outbox
         // counts (pending / sending / sent / failed) plus the
         // newest rows with masked phones (see the
-        // `notifications` module).
+        // `notifications` module). Admin notifications
+        // remake: the list is the canon envelope with a
+        // whole-queue summary; the collection POST is the
+        // platform broadcast; the item routes are the
+        // detail, the gated body read (POST + reason +
+        // audit) and the failed-row retry.
         .route(
             "/v1/admin/notifications",
-            get(notifications::list_notifications_handler),
+            get(notifications::list_notifications_handler)
+                .post(notifications::broadcast_notification_handler),
+        )
+        .route(
+            "/v1/admin/notifications/:id",
+            get(notifications::get_notification_handler),
+        )
+        .route(
+            "/v1/admin/notifications/:id/body",
+            post(notifications::view_notification_body_handler),
+        )
+        .route(
+            "/v1/admin/notifications/:id/retry",
+            post(notifications::retry_notification_handler),
         )
         // Coupons (Wave 14): stateless preview for buyers, seller
         // CRUD for store coupons, admin CRUD for platform coupons.

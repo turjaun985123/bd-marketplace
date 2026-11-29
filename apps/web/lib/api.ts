@@ -7474,49 +7474,205 @@ export function getAdminAuditLog(
 }
 
 /**
- * Notification outbox counts (Wave 29): how many queued SMS
- * notifications sit in each status. `failed` is the health
- * signal — rows that exhausted their 3 send attempts (in a
- * deployment without an SMS gateway, every row lands there
- * with `sms_not_configured` recorded).
+ * One registered notification kind with its whole-queue
+ * count (admin notifications remake). The admin page's
+ * kind filter is fed from this list — it comes from the
+ * domain registry through the API, so the filter can
+ * never drift from the kinds the platform can send.
  */
-export interface NotificationCounts {
+export interface AdminNotificationKindCount {
+  kind: string;
+  label_bn: string;
+  label_en: string;
+  total: number;
+}
+
+/**
+ * Recipient counts per broadcast audience (admin
+ * notifications remake): the broadcast dialog's
+ * pre-flight numbers, straight from the API.
+ */
+export interface AdminNotificationAudiences {
+  all: number;
+  buyers: number;
+  sellers: number;
+}
+
+/**
+ * The admin notifications summary (admin notifications
+ * remake): whole-queue counts by delivery status — the
+ * Wave 29 counts, renamed to the canon `summary` and
+ * extended with every kind's count and the broadcast
+ * audience sizes. `failed` is the health signal — rows
+ * that exhausted their 3 send attempts (in a deployment
+ * without an SMS gateway, every row lands there with
+ * `sms_not_configured` recorded).
+ */
+export interface AdminNotificationSummary {
   pending: number;
   sending: number;
   sent: number;
   failed: number;
+  total: number;
+  by_kind: AdminNotificationKindCount[];
+  audiences: AdminNotificationAudiences;
 }
 
 /**
- * One outbox row as the admin sees it (Wave 29). The phone is
- * MASKED — the API never returns the full number here.
+ * One outbox row as the admin sees it (admin
+ * notifications remake). The phone is MASKED — the API
+ * never returns the full number here — and the row
+ * carries NO body: the stored body is behind the gated
+ * read (see viewAdminNotificationBody). `last_error` is
+ * the most recent delivery error, not a state: a pending
+ * row keeps the error of its last failed attempt.
  */
 export interface AdminNotification {
   id: string;
   kind: string;
+  kind_label_bn: string;
+  kind_label_en: string;
+  recipient_user_id: string;
+  recipient_name: string | null;
+  recipient_role: string;
   phone_masked: string;
+  store_name: string | null;
   status: string;
   attempts: number;
   last_error: string | null;
   created_at: string;
   sent_at: string | null;
+  read_at: string | null;
 }
 
+/** GET /v1/admin/notifications — the canon list envelope (admin only). */
 export interface AdminNotificationList {
-  counts: NotificationCounts;
   items: AdminNotification[];
+  total: number;
+  page: number;
+  limit: number;
+  summary: AdminNotificationSummary;
+}
+
+/**
+ * GET /v1/admin/notifications/{id} — the list fields plus
+ * the delivery claim state, the payload's safe
+ * identifiers and the row's audit history. Still no
+ * body: that read is gated.
+ */
+export interface AdminNotificationDetail extends AdminNotification {
+  claimed_at: string | null;
+  stale_sending: boolean;
+  store_id: string | null;
+  order_id: string | null;
+  sub_order_id: string | null;
+  audit_entries: AdminAuditEntry[];
+}
+
+/** POST /v1/admin/notifications/{id}/body — the gated body read's answer. */
+export interface AdminNotificationBody {
+  id: string;
+  kind: string;
+  body: string;
+}
+
+/** POST /v1/admin/notifications — the broadcast's queued count. */
+export interface AdminBroadcastResult {
+  kind: string;
+  audience: string;
+  queued: number;
 }
 
 /** GET /v1/admin/notifications — admin only (the API answers 403 otherwise). */
 export function getAdminNotifications(
   token: string,
-  params?: { status?: string; limit?: number }
+  params?: {
+    status?: string;
+    kind?: string;
+    recipient?: string;
+    q?: string;
+    sort?: string;
+    page?: number;
+    limit?: number;
+  }
 ): Promise<AdminNotificationList> {
   const search = new URLSearchParams();
   if (params?.status) search.set("status", params.status);
+  if (params?.kind) search.set("kind", params.kind);
+  if (params?.recipient) search.set("recipient", params.recipient);
+  if (params?.q) search.set("q", params.q);
+  if (params?.sort) search.set("sort", params.sort);
+  if (params?.page) search.set("page", String(params.page));
   if (params?.limit) search.set("limit", String(params.limit));
   const qs = search.toString();
   return call(`/v1/admin/notifications${qs ? `?${qs}` : ""}`, { token });
+}
+
+/** GET /v1/admin/notifications/{id} — detail + audit history (admin). */
+export function getAdminNotification(
+  token: string,
+  notificationId: string
+): Promise<AdminNotificationDetail> {
+  return call(`/v1/admin/notifications/${encodeURIComponent(notificationId)}`, {
+    token,
+  });
+}
+
+/**
+ * POST /v1/admin/notifications/{id}/body — the gated
+ * read of the stored body (admin notifications remake).
+ * The reason is REQUIRED and validated, the read is
+ * audited BEFORE the body is released, and the API
+ * answers with no-store headers: the body quotes
+ * amounts, payment references and admin reasons.
+ */
+export function viewAdminNotificationBody(
+  token: string,
+  notificationId: string,
+  reason: string
+): Promise<AdminNotificationBody> {
+  return call(`/v1/admin/notifications/${encodeURIComponent(notificationId)}/body`, {
+    method: "POST",
+    token,
+    body: { reason },
+  });
+}
+
+/**
+ * POST /v1/admin/notifications/{id}/retry — return one
+ * FAILED row to pending with a fresh attempt budget
+ * (admin notifications remake). Any other status
+ * answers 409. The row's last_error is preserved until
+ * the next delivery outcome overwrites it.
+ */
+export function retryAdminNotification(
+  token: string,
+  notificationId: string
+): Promise<AdminNotificationDetail> {
+  return call(`/v1/admin/notifications/${encodeURIComponent(notificationId)}/retry`, {
+    method: "POST",
+    token,
+  });
+}
+
+/**
+ * POST /v1/admin/notifications — queue a platform
+ * announcement to an audience (admin notifications
+ * remake). The answer counts QUEUED rows, not delivered
+ * messages: the worker's delivery decides what is sent,
+ * and without an SMS gateway the rows fail visibly like
+ * every other kind.
+ */
+export function broadcastAdminNotification(
+  token: string,
+  audience: string,
+  text: string
+): Promise<AdminBroadcastResult> {
+  return call(`/v1/admin/notifications`, {
+    method: "POST",
+    token,
+    body: { audience, text },
+  });
 }
 
 // ---------------------------------------------------------------------------

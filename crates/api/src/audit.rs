@@ -205,6 +205,23 @@
 //!   snapshot — the row and its objects are gone
 //!   afterwards, so the detail is the surviving record
 //!   of what was removed and why.
+//! - `notification.view_body` — target `notification`,
+//!   detail `{reason, kind, status}` (admin notifications
+//!   remake): the gated read of one row's stored body —
+//!   the reason is REQUIRED and validated like the NID
+//!   reveal's; the body itself, the recipient's phone
+//!   and the payload are NEVER detail values.
+//!   `notification.retry` — target `notification`, detail
+//!   `{kind, previous_attempts, previous_last_error}` (a
+//!   failed row returned to `pending` with a fresh
+//!   attempt budget; the preserved `last_error` is a
+//!   delivery diagnostic string — `sms_not_configured…`
+//!   or the reaper's line — never a secret).
+//!   `notification.broadcast` — NO target (the action
+//!   creates rows, it does not act on one), detail
+//!   `{audience, recipients, text}`: the text is
+//!   admin-authored announcement copy recorded so the
+//!   log can answer what was queued to whom.
 //!
 //! What is NEVER logged: secrets of any kind (passwords do not
 //! exist here, but JWT secrets, gateway credentials, OTP codes
