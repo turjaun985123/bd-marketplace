@@ -621,7 +621,34 @@ where
     .bind(input.category_id)
     .fetch_one(executor)
     .await
-    .map_err(|e| ApiError::internal("create product", e))
+    .map_err(|e| {
+        // The one unique constraint this INSERT can hit
+        // is the (store_id, source_ref) partial index:
+        // a concurrent import (bulk or Facebook) claimed
+        // the same reference after the caller's preload.
+        // Surface it as a distinguishable conflict, not
+        // an opaque 500, so the bulk import can reload
+        // the claim and re-dispatch (admin bulk imports
+        // remake); a single create never reaches it (its
+        // source_ref is always None, outside the index).
+        if is_unique_violation(&e) {
+            ApiError::conflict(
+                "a product with this source reference already exists — \
+                 এই রেফারেন্সে একটি পণ্য ইতিমধ্যে আছে",
+            )
+        } else {
+            ApiError::internal("create product", e)
+        }
+    })
+}
+
+/// True when a SQLx error is a Postgres unique
+/// violation (23505) — the reviews.rs local-helper
+/// pattern.
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .map(|db_err| db_err.code().as_deref() == Some("23505"))
+        .unwrap_or(false)
 }
 
 /// Normalize a category label for storage: trimmed, with a blank

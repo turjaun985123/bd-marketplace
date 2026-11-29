@@ -1578,12 +1578,17 @@ export function bulkEditProducts(
   });
 }
 
-/** One row of GET /v1/admin/bulk-imports (Wave 57). */
+/** One row of GET /v1/admin/bulk-imports (Wave 57;
+ * store_status + actor_user_id added by the admin bulk
+ * imports remake — two sellers whose masked phones
+ * collide are still distinguishable by id). */
 export interface AdminBulkImportEntry {
   id: string;
   store_id: string;
   store_slug: string;
   store_name: string;
+  store_status: string;
+  actor_user_id: string;
   actor_phone_masked: string;
   dry_run: boolean;
   total_rows: number;
@@ -1593,12 +1598,93 @@ export interface AdminBulkImportEntry {
   created_at: string;
 }
 
-/** GET /v1/admin/bulk-imports — recent bulk-import runs across all stores. */
-export function listAdminBulkImports(
+/** The admin bulk-import list's whole-queue summary:
+ * counts over EVERY recorded run, never the filtered
+ * page. Created/updated sum over REAL runs only (a dry
+ * run's stored counts are would-creates); error rows
+ * sum over all runs. The facebook_* figures are
+ * DERIVED from the products table — the Facebook
+ * import writes no run record — and count
+ * facebook-born products, never runs. */
+export interface AdminBulkImportSummary {
+  runs_total: number;
+  runs_real: number;
+  runs_dry: number;
+  total_rows: number;
+  created_count: number;
+  updated_count: number;
+  error_count: number;
+  stores_count: number;
+  facebook_products: number;
+  facebook_stores: number;
+}
+
+/** GET /v1/admin/bulk-imports envelope (admin bulk
+ * imports remake): the filtered page + its total + the
+ * whole-queue summary. */
+export interface AdminBulkImportList {
+  items: AdminBulkImportEntry[];
+  total: number;
+  page: number;
+  limit: number;
+  summary: AdminBulkImportSummary;
+}
+
+/** Filters for GET /v1/admin/bulk-imports. `from`/`to`
+ * are Asia/Dhaka calendar days (YYYY-MM-DD, `to`
+ * inclusive); an invalid value is a JSON 400 from the
+ * API, never a silently wider list. */
+export interface AdminBulkImportListParams {
+  page?: number;
+  limit?: number;
+  store_id?: string;
+  dry_run?: boolean;
+  has_errors?: boolean;
+  q?: string;
+  from?: string;
+  to?: string;
+  sort?: "newest" | "oldest";
+}
+
+/** GET /v1/admin/bulk-imports — bulk-import runs across
+ * all stores (COMPLETED runs only: a fatally rejected
+ * sheet records nothing). */
+export function getAdminBulkImports(
   token: string,
-  limit = 50
-): Promise<AdminBulkImportEntry[]> {
-  return call(`/v1/admin/bulk-imports?limit=${limit}`, { token });
+  params: AdminBulkImportListParams = {}
+): Promise<AdminBulkImportList> {
+  const query = new URLSearchParams();
+  if (params.page !== undefined) query.set("page", String(params.page));
+  if (params.limit !== undefined) query.set("limit", String(params.limit));
+  if (params.store_id) query.set("store_id", params.store_id);
+  if (params.dry_run !== undefined) query.set("dry_run", String(params.dry_run));
+  if (params.has_errors !== undefined)
+    query.set("has_errors", String(params.has_errors));
+  if (params.q) query.set("q", params.q);
+  if (params.from) query.set("from", params.from);
+  if (params.to) query.set("to", params.to);
+  if (params.sort) query.set("sort", params.sort);
+  const qs = query.toString();
+  return call(`/v1/admin/bulk-imports${qs ? `?${qs}` : ""}`, { token });
+}
+
+/** GET /v1/admin/bulk-imports/{id} (admin bulk imports
+ * remake): the list entry, flattened, plus the run's
+ * full report — masked on the API read side (digit
+ * runs in error messages / notes / the image error are
+ * phone-masked; the sku stays verbatim) — plus the
+ * count of rows whose image attach failed, a failure
+ * class error_count cannot express. */
+export interface AdminBulkImportDetail extends AdminBulkImportEntry {
+  image_error_count: number;
+  report: BulkImportReport;
+}
+
+export function getAdminBulkImportDetail(
+  token: string,
+  importId: string
+): Promise<AdminBulkImportDetail> {
+  return call(`/v1/admin/bulk-imports/${importId}`, { token });
 }
 
 // ---- Product media (Wave 51) ----

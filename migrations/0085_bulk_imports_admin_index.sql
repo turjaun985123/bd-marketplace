@@ -1,0 +1,26 @@
+-- Admin bulk imports remake (surface 23): the admin
+-- cross-store list's ordering index.
+--
+-- Until now the only index on bulk_imports was
+-- (store_id, created_at DESC) from 0063, which serves
+-- the SELLER history (one store's runs, newest first)
+-- but cannot produce a platform-wide created_at order:
+-- the admin list seq-scanned the whole table and
+-- top-N sorted it on every page load, with no id
+-- tiebreaker, so runs sharing a timestamp (now() is
+-- transaction-start time) could swap across the limit
+-- boundary between reloads. This index serves the
+-- remade list's default order — newest first with the
+-- deterministic id tiebreaker every other remade admin
+-- queue uses (0073/0076/0077/0080/0081/0084) — and
+-- turns the cross-store dry_run / has_errors filters
+-- into early-terminating ordered walks.
+--
+-- Deliberately NOT indexed: actor_user_id (the remake
+-- ships no actor filter — the actor is display-only,
+-- masked), error_count (a post-filter predicate, not
+-- an access path), and the report jsonb (no JSONB-path
+-- query exists; list queries never select it, keeping
+-- TOAST cost on the primary-key detail fetch only).
+CREATE INDEX bulk_imports_created_id_idx
+    ON bulk_imports (created_at DESC, id DESC);

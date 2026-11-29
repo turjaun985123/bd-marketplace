@@ -74,8 +74,11 @@ pub const BULK_IMPORT_BODY_LIMIT_BYTES: usize = 4 * 1_024 * 1_024;
 /// seller's sku in `source_ref`).
 pub const BULK_SOURCE: &str = "bulk";
 
-/// One row's outcome in an import report.
-#[derive(Debug, Clone, Serialize)]
+/// One row's outcome in an import report. Deserialize
+/// is derived so the admin detail can round-trip the
+/// stored report through this typed shape before
+/// masking it (admin bulk imports remake).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BulkRowOutcome {
     pub row_number: usize,
     pub sku: Option<String>,
@@ -98,7 +101,9 @@ pub struct BulkRowOutcome {
 /// The import report: counts plus one outcome per data
 /// row, in file order. Serialised verbatim into
 /// `bulk_imports.report` for the history endpoints.
-#[derive(Debug, Clone, Serialize)]
+/// Deserialize is derived for the admin detail's
+/// round-trip (see [`BulkRowOutcome`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BulkImportReport {
     pub import_id: Option<Uuid>,
     pub store_id: Uuid,
@@ -317,6 +322,57 @@ pub async fn import_bulk_csv(
     Ok(report)
 }
 
+/// The per-row refusal for a sku claimed by a product
+/// created OUTSIDE bulk import: the bulk path never
+/// hijacks a product it did not create. Shared by the
+/// preload match and the concurrent-claim re-dispatch
+/// in `apply_bulk_row`, so the two paths can never
+/// word the same refusal differently.
+fn sku_claimed_outcome(
+    row: &BulkProductRow,
+    notes: Vec<String>,
+    base: BulkRowOutcome,
+) -> BulkRowOutcome {
+    BulkRowOutcome {
+        errors: vec![BulkFieldError {
+            field: "sku".to_string(),
+            message: format!(
+                "sku '{}' is already used by a product created outside bulk import; \
+                 rename the sku or edit that product directly — \
+                 '{}' SKU-টি অন্য উপায়ে তৈরি পণ্যে ব্যবহৃত হচ্ছে",
+                row.sku, row.sku
+            ),
+        }],
+        notes,
+        ..base
+    }
+}
+
+/// The per-row refusal for a sku whose product the
+/// PLATFORM has taken down (admin products remake):
+/// the import writes nothing for the row, and the
+/// takedown flag itself is never touched by an import.
+/// Shared by the preload match and the concurrent-claim
+/// re-dispatch in `apply_bulk_row`.
+fn sku_taken_down_outcome(
+    row: &BulkProductRow,
+    notes: Vec<String>,
+    base: BulkRowOutcome,
+) -> BulkRowOutcome {
+    BulkRowOutcome {
+        errors: vec![BulkFieldError {
+            field: "sku".to_string(),
+            message: format!(
+                "product with sku '{}' has been removed by the platform and cannot be edited by import — \
+                 '{}' SKU-এর পণ্যটি প্ল্যাটফর্ম থেকে সরিয়ে নেওয়া হয়েছে; আমদানি দিয়ে সম্পাদনা করা যাবে না",
+                row.sku, row.sku
+            ),
+        }],
+        notes,
+        ..base
+    }
+}
+
 /// Apply one validated row: resolve its category, match
 /// it against the store's sku claims, then create or
 /// update — or explain, in the outcome, why neither
@@ -355,19 +411,9 @@ async fn apply_bulk_row(
 
     let claim = existing.iter().find(|entry| entry.source_ref == row.sku);
     match claim {
-        Some(entry) if entry.source != BULK_SOURCE => Ok(BulkRowOutcome {
-            errors: vec![BulkFieldError {
-                field: "sku".to_string(),
-                message: format!(
-                    "sku '{}' is already used by a product created outside bulk import; \
-                     rename the sku or edit that product directly — \
-                     '{}' SKU-টি অন্য উপায়ে তৈরি পণ্যে ব্যবহৃত হচ্ছে",
-                    row.sku, row.sku
-                ),
-            }],
-            notes,
-            ..base
-        }),
+        Some(entry) if entry.source != BULK_SOURCE => {
+            Ok(sku_claimed_outcome(row, notes, base))
+        }
         Some(entry) => {
             // Admin products remake: a product the
             // PLATFORM has taken down refuses the row.
@@ -383,18 +429,7 @@ async fn apply_bulk_row(
             // lie. Nothing is written, and the flag itself
             // is never touched by an import.
             if entry.admin_hidden {
-                return Ok(BulkRowOutcome {
-                    errors: vec![BulkFieldError {
-                        field: "sku".to_string(),
-                        message: format!(
-                            "product with sku '{}' has been removed by the platform and cannot be edited by import — \
-                             '{}' SKU-এর পণ্যটি প্ল্যাটফর্ম থেকে সরিয়ে নেওয়া হয়েছে; আমদানি দিয়ে সম্পাদনা করা যাবে না",
-                            row.sku, row.sku
-                        ),
-                    }],
-                    notes,
-                    ..base
-                });
+                return Ok(sku_taken_down_outcome(row, notes, base));
             }
             let product_id = entry.id;
             if dry_run {
@@ -438,8 +473,82 @@ async fn apply_bulk_row(
                     ..base
                 });
             }
-            let product_id =
-                create_bulk_product(pool, store_id, row, category_id, category_label).await?;
+            let product_id = match create_bulk_product(
+                pool,
+                store_id,
+                row,
+                category_id,
+                category_label.clone(),
+            )
+            .await
+            {
+                Ok(product_id) => product_id,
+                Err(error) if error.status == StatusCode::CONFLICT => {
+                    // A concurrent run (a second bulk
+                    // import, or a Facebook import) claimed
+                    // this sku after the preload snapshot
+                    // was taken, and the (store_id,
+                    // source_ref) unique index refused the
+                    // insert. Reload the claim and
+                    // re-dispatch through the same rules
+                    // the preload match above applies, so
+                    // two simultaneous runs of one sheet
+                    // behave exactly as if they had run in
+                    // sequence — the loser's rows update —
+                    // instead of the loser aborting
+                    // mid-batch with its earlier rows
+                    // committed and no history row written
+                    // (admin bulk imports remake). The
+                    // create's cap spend is refunded first:
+                    // updates are free.
+                    *cap_budget += 1;
+                    let reloaded: Option<ExistingBulkRow> = sqlx::query_as(
+                        "SELECT id, store_id, source_ref, source, stock, \
+                         (admin_hidden_at IS NOT NULL) AS admin_hidden FROM products \
+                         WHERE store_id = $1 AND source_ref = $2",
+                    )
+                    .bind(store_id)
+                    .bind(&row.sku)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|e| ApiError::internal("reload bulk sku claim", e))?;
+                    match reloaded {
+                        Some(entry) if entry.source != BULK_SOURCE => {
+                            return Ok(sku_claimed_outcome(row, notes, base));
+                        }
+                        Some(entry) if entry.admin_hidden => {
+                            return Ok(sku_taken_down_outcome(row, notes, base));
+                        }
+                        Some(entry) => {
+                            let product_id = entry.id;
+                            update_bulk_product(
+                                pool,
+                                user,
+                                &entry,
+                                row,
+                                category_id,
+                                category_label,
+                                &mut notes,
+                            )
+                            .await?;
+                            let image_error =
+                                attach_row_image(pool, product_id, row).await;
+                            return Ok(BulkRowOutcome {
+                                action: "updated".to_string(),
+                                product_id: Some(product_id),
+                                notes,
+                                image_error,
+                                ..base
+                            });
+                        }
+                        // A conflict with no claim to
+                        // reload is not this race — keep
+                        // the old behaviour and surface it.
+                        None => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
             let image_error = attach_row_image(pool, product_id, row).await;
             Ok(BulkRowOutcome {
                 action: "created".to_string(),
@@ -814,13 +923,21 @@ pub async fn bulk_import_history_handler(
 /// One row of the admin import-activity view: a run plus
 /// the store it targeted and the actor's MASKED phone
 /// (the audit views' convention — full numbers never
-/// leave through an admin list).
+/// leave through an admin list). The actor's user id
+/// rides along (admin bulk imports remake): two sellers
+/// whose masked phones collide must still be
+/// distinguishable, the audit viewer's lesson.
 #[derive(Debug, Serialize)]
 pub struct AdminBulkImportEntry {
     pub id: Uuid,
     pub store_id: Uuid,
     pub store_slug: String,
     pub store_name: String,
+    /// The store's current lifecycle status: a suspended
+    /// store's runs are flagged, not passed off as
+    /// normal activity (admin bulk imports remake).
+    pub store_status: String,
+    pub actor_user_id: Uuid,
     pub actor_phone_masked: String,
     pub dry_run: bool,
     pub total_rows: i32,
@@ -830,70 +947,442 @@ pub struct AdminBulkImportEntry {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct AdminBulkImportsQuery {
-    pub limit: Option<i64>,
+#[derive(Debug, FromRow)]
+struct AdminBulkImportRow {
+    id: Uuid,
+    store_id: Uuid,
+    store_slug: String,
+    store_name: String,
+    store_status: String,
+    actor_user_id: Uuid,
+    actor_phone: String,
+    dry_run: bool,
+    total_rows: i32,
+    created_count: i32,
+    updated_count: i32,
+    error_count: i32,
+    created_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// GET /v1/admin/bulk-imports?limit= — the operator's
+fn entry_from_admin_row(row: AdminBulkImportRow) -> AdminBulkImportEntry {
+    AdminBulkImportEntry {
+        id: row.id,
+        store_id: row.store_id,
+        store_slug: row.store_slug,
+        store_name: row.store_name,
+        store_status: row.store_status,
+        actor_user_id: row.actor_user_id,
+        actor_phone_masked: domain::mask_phone(&row.actor_phone),
+        dry_run: row.dry_run,
+        total_rows: row.total_rows,
+        created_count: row.created_count,
+        updated_count: row.updated_count,
+        error_count: row.error_count,
+        created_at: row.created_at,
+    }
+}
+
+/// The whole-queue summary for the admin list: counts
+/// over EVERY recorded run (never the filtered page —
+/// the audit/notifications rule), derived one way from
+/// the denormalised count columns. Created/updated sum
+/// over REAL runs only: a dry run's stored counts fold
+/// in its would-creates, and announcing previews as
+/// products that exist was the pre-remake page's
+/// headline lie. Error rows sum over ALL runs — a dry
+/// run's errors are a real support signal. The Facebook
+/// figures are DERIVED from the products table (the
+/// Facebook import writes no run record at all): they
+/// count facebook-born products, never runs, and are
+/// labelled as such wherever they are shown.
+#[derive(Debug, Serialize)]
+pub struct AdminBulkImportSummary {
+    pub runs_total: i64,
+    pub runs_real: i64,
+    pub runs_dry: i64,
+    pub total_rows: i64,
+    pub created_count: i64,
+    pub updated_count: i64,
+    pub error_count: i64,
+    pub stores_count: i64,
+    pub facebook_products: i64,
+    pub facebook_stores: i64,
+}
+
+/// A page of admin bulk-import entries plus the total
+/// count of the FILTERED set and the whole-queue
+/// summary (the audit list envelope's shape).
+#[derive(Debug, Serialize)]
+pub struct AdminBulkImportList {
+    pub items: Vec<AdminBulkImportEntry>,
+    pub total: i64,
+    pub page: i64,
+    pub limit: i64,
+    pub summary: AdminBulkImportSummary,
+}
+
+/// Query for the admin bulk-import list. Every value
+/// arrives as a string and is parsed in the handler, so
+/// a malformed value is the standard JSON 400, never a
+/// plain-text extractor rejection (the audit canon).
+#[derive(Debug, Deserialize)]
+pub struct AdminBulkImportsQuery {
+    pub page: Option<String>,
+    pub limit: Option<String>,
+    pub store_id: Option<String>,
+    pub dry_run: Option<String>,
+    pub has_errors: Option<String>,
+    pub q: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub sort: Option<String>,
+}
+
+/// The validated admin-list filters (fail closed: an
+/// unparseable or unknown value is a 400, never a
+/// silently wider or empty list).
+struct AdminBulkImportFilters {
+    store_id: Option<Uuid>,
+    dry_run: Option<bool>,
+    has_errors: Option<bool>,
+    like: Option<String>,
+    from: Option<chrono::NaiveDate>,
+    to: Option<chrono::NaiveDate>,
+    sort: domain::BulkImportSort,
+}
+
+fn parse_import_page_param(
+    raw: Option<&str>,
+    name: &str,
+) -> Result<Option<i64>, ApiError> {
+    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    value
+        .parse::<i64>()
+        .map(Some)
+        .map_err(|_| ApiError::bad_request(format!("{name} must be a number")))
+}
+
+fn parse_import_bool_param(
+    raw: Option<&str>,
+    name: &str,
+) -> Result<Option<bool>, ApiError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        Some(_) => Err(ApiError::bad_request(format!(
+            "{name} must be true or false"
+        ))),
+    }
+}
+
+fn parse_import_date(
+    raw: Option<&str>,
+    name: &str,
+) -> Result<Option<chrono::NaiveDate>, ApiError> {
+    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map(Some)
+        .map_err(|_| ApiError::bad_request(format!("{name} must be a YYYY-MM-DD date")))
+}
+
+fn admin_bulk_import_filters(
+    query: &AdminBulkImportsQuery,
+) -> Result<AdminBulkImportFilters, ApiError> {
+    let store_id = match query.store_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(value) => Some(Uuid::parse_str(value).map_err(|_| {
+            ApiError::bad_request("store_id must be a store id (uuid)")
+        })?),
+    };
+    let from = parse_import_date(query.from.as_deref(), "from")?;
+    let to = parse_import_date(query.to.as_deref(), "to")?;
+    if let (Some(from), Some(to)) = (from, to) {
+        if from > to {
+            return Err(ApiError::bad_request("from must not be after to"));
+        }
+    }
+    Ok(AdminBulkImportFilters {
+        store_id,
+        dry_run: parse_import_bool_param(query.dry_run.as_deref(), "dry_run")?,
+        has_errors: parse_import_bool_param(query.has_errors.as_deref(), "has_errors")?,
+        like: query
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(domain::search_like_pattern),
+        from,
+        to,
+        sort: domain::validate_bulk_import_list_sort(
+            query.sort.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        )
+        .map_err(ApiError::bad_request)?,
+    })
+}
+
+/// The admin list's filter predicate, interpolated into
+/// BOTH the count query and the page query with
+/// identical binds ($1 store, $2 dry_run, $3 has_errors,
+/// $4 search pattern, $5 from, $6 to), so `total` always
+/// counts exactly the set the pages walk. The date arms
+/// are the audit surface's Asia/Dhaka calendar days,
+/// half-open with `to` inclusive.
+const ADMIN_BULK_IMPORT_WHERE: &str = "($1::uuid IS NULL OR b.store_id = $1) \
+    AND ($2::boolean IS NULL OR b.dry_run = $2) \
+    AND ($3::boolean IS NULL OR (b.error_count > 0) = $3) \
+    AND ($4::text IS NULL OR s.name ILIKE $4 OR s.slug ILIKE $4) \
+    AND ($5::date IS NULL OR b.created_at >= ($5::date AT TIME ZONE 'Asia/Dhaka')) \
+    AND ($6::date IS NULL OR b.created_at < (($6::date + 1) AT TIME ZONE 'Asia/Dhaka'))";
+
+fn admin_bulk_import_order_by(sort: domain::BulkImportSort) -> &'static str {
+    match sort {
+        domain::BulkImportSort::Newest => "b.created_at DESC, b.id DESC",
+        domain::BulkImportSort::Oldest => "b.created_at ASC, b.id ASC",
+    }
+}
+
+async fn admin_bulk_import_summary(
+    pool: &PgPool,
+) -> Result<AdminBulkImportSummary, ApiError> {
+    #[derive(FromRow)]
+    struct SummaryRow {
+        runs_total: i64,
+        runs_real: i64,
+        runs_dry: i64,
+        total_rows: i64,
+        created_count: i64,
+        updated_count: i64,
+        error_count: i64,
+        stores_count: i64,
+    }
+    let row: SummaryRow = sqlx::query_as(
+        "SELECT COUNT(*)::bigint AS runs_total, \
+         COUNT(*) FILTER (WHERE NOT dry_run)::bigint AS runs_real, \
+         COUNT(*) FILTER (WHERE dry_run)::bigint AS runs_dry, \
+         COALESCE(SUM(total_rows), 0)::bigint AS total_rows, \
+         COALESCE(SUM(created_count) FILTER (WHERE NOT dry_run), 0)::bigint AS created_count, \
+         COALESCE(SUM(updated_count) FILTER (WHERE NOT dry_run), 0)::bigint AS updated_count, \
+         COALESCE(SUM(error_count), 0)::bigint AS error_count, \
+         COUNT(DISTINCT store_id)::bigint AS stores_count \
+         FROM bulk_imports",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("summarise admin bulk imports", e))?;
+    let (facebook_products, facebook_stores): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint, COUNT(DISTINCT store_id)::bigint \
+         FROM products WHERE source = 'facebook'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("count facebook-imported products", e))?;
+    Ok(AdminBulkImportSummary {
+        runs_total: row.runs_total,
+        runs_real: row.runs_real,
+        runs_dry: row.runs_dry,
+        total_rows: row.total_rows,
+        created_count: row.created_count,
+        updated_count: row.updated_count,
+        error_count: row.error_count,
+        stores_count: row.stores_count,
+        facebook_products,
+        facebook_stores,
+    })
+}
+
+/// GET /v1/admin/bulk-imports — the operator's
 /// cross-store view of bulk catalogue activity (support
 /// and abuse watch: a seller bulk-creating thousands of
 /// rows, or a store whose sheets keep failing, is visible
 /// here without opening the store's own history). Admin
 /// only, like every /v1/admin route (JWT-only under the
 /// Wave 37 key exclusions).
+///
+/// The view's honesty limits, stated once here and on
+/// the page: it lists COMPLETED runs only. A fatally
+/// malformed sheet (bad header, over the 500-row cap,
+/// over the body limit) records nothing, and a run that
+/// dies mid-batch applies its already-committed rows
+/// with no record — so the stores whose sheets fail
+/// worst are the ones this list cannot show. That is
+/// the settled Wave 57 recording contract, not a filter
+/// this endpoint applies.
 pub async fn admin_bulk_imports_handler(
     State(state): State<AppState>,
     user: AuthUser,
     Query(query): Query<AdminBulkImportsQuery>,
-) -> Result<Json<Vec<AdminBulkImportEntry>>, ApiError> {
+) -> Result<Json<AdminBulkImportList>, ApiError> {
     crate::admin::require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    #[derive(FromRow)]
-    struct AdminBulkImportRow {
-        id: Uuid,
-        store_id: Uuid,
-        store_slug: String,
-        store_name: String,
-        actor_phone: String,
-        dry_run: bool,
-        total_rows: i32,
-        created_count: i32,
-        updated_count: i32,
-        error_count: i32,
-        created_at: chrono::DateTime<chrono::Utc>,
-    }
-    let rows: Vec<AdminBulkImportRow> = sqlx::query_as(
+    let filters = admin_bulk_import_filters(&query)?;
+    let (page, limit) = crate::products::clamp_pagination(
+        parse_import_page_param(query.page.as_deref(), "page")?,
+        parse_import_page_param(query.limit.as_deref(), "limit")?,
+    );
+    let offset = (page - 1) * limit;
+
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM bulk_imports b \
+         JOIN stores s ON s.id = b.store_id WHERE {ADMIN_BULK_IMPORT_WHERE}"
+    ))
+    .bind(filters.store_id)
+    .bind(filters.dry_run)
+    .bind(filters.has_errors)
+    .bind(&filters.like)
+    .bind(filters.from)
+    .bind(filters.to)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("count admin bulk imports", e))?;
+
+    let rows: Vec<AdminBulkImportRow> = sqlx::query_as(&format!(
         "SELECT b.id, b.store_id, s.slug AS store_slug, s.name AS store_name, \
-         u.phone AS actor_phone, b.dry_run, b.total_rows, b.created_count, \
-         b.updated_count, b.error_count, b.created_at \
+         s.status AS store_status, b.actor_user_id, u.phone AS actor_phone, \
+         b.dry_run, b.total_rows, b.created_count, b.updated_count, \
+         b.error_count, b.created_at \
          FROM bulk_imports b \
          JOIN stores s ON s.id = b.store_id \
          JOIN users u ON u.id = b.actor_user_id \
-         ORDER BY b.created_at DESC LIMIT $1",
-    )
+         WHERE {ADMIN_BULK_IMPORT_WHERE} \
+         ORDER BY {} LIMIT $7 OFFSET $8",
+        admin_bulk_import_order_by(filters.sort)
+    ))
+    .bind(filters.store_id)
+    .bind(filters.dry_run)
+    .bind(filters.has_errors)
+    .bind(&filters.like)
+    .bind(filters.from)
+    .bind(filters.to)
     .bind(limit)
+    .bind(offset)
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("list admin bulk imports", e))?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| AdminBulkImportEntry {
-                id: row.id,
-                store_id: row.store_id,
-                store_slug: row.store_slug,
-                store_name: row.store_name,
-                actor_phone_masked: domain::mask_phone(&row.actor_phone),
-                dry_run: row.dry_run,
-                total_rows: row.total_rows,
-                created_count: row.created_count,
-                updated_count: row.updated_count,
-                error_count: row.error_count,
-                created_at: row.created_at,
-            })
-            .collect(),
-    ))
+
+    let summary = admin_bulk_import_summary(pool).await?;
+    Ok(Json(AdminBulkImportList {
+        items: rows.into_iter().map(entry_from_admin_row).collect(),
+        total,
+        page,
+        limit,
+        summary,
+    }))
+}
+
+/// One admin bulk-import run in full: the list entry
+/// plus the run's stored report, masked for the admin
+/// read (see [`mask_admin_import_report`]), plus the
+/// count of rows whose image attach failed — a failure
+/// class the run's counts cannot express (an
+/// all-image-failures run has error_count 0).
+#[derive(Debug, Serialize)]
+pub struct AdminBulkImportDetail {
+    #[serde(flatten)]
+    pub entry: AdminBulkImportEntry,
+    pub image_error_count: i64,
+    pub report: BulkImportReport,
+}
+
+/// Mask a stored import report for the ADMIN read. The
+/// report is the seller's own catalogue data, so this
+/// is masking, not the gated reveal the platform uses
+/// for credentials (the admin orders/content
+/// proportionality precedent: operational data the
+/// seller already sees is read on a plain admin GET).
+/// What must not republish is an identifier pasted into
+/// the WRONG cell — a phone or wallet number in a
+/// numeric column rides the parser's error echo
+/// verbatim. So: the structured `sku` stays verbatim
+/// (it is the correlation key the admin came for, and
+/// public via the products themselves), while every
+/// free-text echo — error messages, notes, the image
+/// error — passes through `domain::mask_digit_runs`.
+/// The stored row is never rewritten; the seller's own
+/// detail keeps serving the report verbatim.
+fn mask_admin_import_report(report: &mut BulkImportReport) {
+    for outcome in &mut report.outcomes {
+        for error in &mut outcome.errors {
+            error.message = domain::mask_digit_runs(&error.message);
+        }
+        for note in &mut outcome.notes {
+            *note = domain::mask_digit_runs(note);
+        }
+        if let Some(image_error) = &mut outcome.image_error {
+            *image_error = mask_import_image_error(image_error);
+        }
+    }
+}
+
+/// Mask one image-attach error: digit runs as usual,
+/// and if the (downstream-owned) message embeds a URL,
+/// its query/fragment — a possible signature — is cut,
+/// the audit viewer's external_url rule.
+fn mask_import_image_error(text: &str) -> String {
+    let masked = domain::mask_digit_runs(text);
+    if let Some(start) = masked.find("http") {
+        let tail = &masked[start..];
+        if let Some(cut) = tail.find(['?', '#']) {
+            return format!("{}{}", &masked[..start], &tail[..cut]);
+        }
+    }
+    masked
+}
+
+/// GET /v1/admin/bulk-imports/:id — one run's full
+/// report for support work ("why does this store's
+/// sheet keep failing?"), which the pre-remake surface
+/// made impossible: the only detail handler is the
+/// seller's, judged by store membership, so a platform
+/// admin got a 404. Admin only; the read is not
+/// reason-gated or separately audited (the report is
+/// seller-supplied catalogue data — see
+/// [`mask_admin_import_report`]).
+pub async fn admin_bulk_import_detail_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(import_id): Path<Uuid>,
+) -> Result<Json<AdminBulkImportDetail>, ApiError> {
+    crate::admin::require_admin(&state, &user).await?;
+    let pool = state.require_pool()?;
+    #[derive(FromRow)]
+    struct AdminBulkImportDetailRow {
+        #[sqlx(flatten)]
+        entry: AdminBulkImportRow,
+        report: serde_json::Value,
+    }
+    let row: Option<AdminBulkImportDetailRow> = sqlx::query_as(
+        "SELECT b.id, b.store_id, s.slug AS store_slug, s.name AS store_name, \
+         s.status AS store_status, b.actor_user_id, u.phone AS actor_phone, \
+         b.dry_run, b.total_rows, b.created_count, b.updated_count, \
+         b.error_count, b.created_at, b.report \
+         FROM bulk_imports b \
+         JOIN stores s ON s.id = b.store_id \
+         JOIN users u ON u.id = b.actor_user_id \
+         WHERE b.id = $1",
+    )
+    .bind(import_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| ApiError::internal("load admin bulk import", e))?;
+    let row = row.ok_or_else(|| ApiError::not_found("import not found"))?;
+    let mut report: BulkImportReport = serde_json::from_value(row.report)
+        .map_err(|e| ApiError::internal_any("decode stored import report", e))?;
+    let image_error_count = report
+        .outcomes
+        .iter()
+        .filter(|outcome| outcome.image_error.is_some())
+        .count() as i64;
+    mask_admin_import_report(&mut report);
+    Ok(Json(AdminBulkImportDetail {
+        entry: entry_from_admin_row(row.entry),
+        image_error_count,
+        report,
+    }))
 }
 
 /// GET /v1/seller/products/import-history/:id — the full

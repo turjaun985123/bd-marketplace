@@ -183,13 +183,17 @@ per-variable table; this is the launch-critical subset.
   build time** (Next.js inlines `NEXT_PUBLIC_*` into the browser
   bundle; changing it means rebuilding the web image).
 
-**Must be OFF (all three are dev simulators — local/CI only):**
+**Must be OFF (all four are dev simulators — local/CI only):**
 
 - `PAYMENTS_DEV_MODE` — DEV payment simulator (fake paid callbacks).
 - `COURIER_DEV_MODE` — DEV courier simulator (fake bookings/tracking).
 - SMS dev mode — `APP_ENV` must not be `dev` and `SMS_DEV_MODE` must
   not be `true`, or OTP codes are logged and returned in API
   responses (`dev_otp`) — public codes.
+- `DEMO_SEED` — the worker's demo-catalogue seed (8 stores /
+  161 products through the real import path). Off in production:
+  its runs are indistinguishable from real seller imports in
+  the admin bulk-import list.
 
 **First admin (SQL-only, by design — there is no admin signup):**
 

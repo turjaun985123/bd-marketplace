@@ -274,7 +274,7 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, NaiveDate, Utc};
-use domain::{mask_phone, AuditSort};
+use domain::{mask_digit_runs, mask_phone, AuditSort};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
@@ -467,41 +467,16 @@ fn entry_from_row(row: AuditRow, mask_detail: bool) -> AdminAuditEntry {
 /// with on the audit-log read side.
 const AUDIT_DETAIL_MASKED: &str = "[masked]";
 
-/// Mask digit runs of 7 or more (Latin or Bengali
-/// digits) inside a free-text detail value, keeping
-/// the first and last three digits — the
-/// `domain::mask_phone` reveal shape. A wallet or
-/// phone number pasted into a note, reason or
-/// payment reference must not republish through the
-/// audit viewer; shorter runs (amounts, counts, short
-/// references) pass through untouched.
-fn mask_digit_runs(text: &str) -> String {
-    fn is_digit(c: char) -> bool {
-        c.is_ascii_digit() || ('\u{09E6}'..='\u{09EF}').contains(&c)
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut run: Vec<char> = Vec::new();
-    let flush = |run: &Vec<char>, out: &mut String| {
-        if run.len() >= 7 {
-            out.extend(run.iter().take(3));
-            out.push_str("****");
-            out.extend(run.iter().skip(run.len() - 3));
-        } else {
-            out.extend(run.iter());
-        }
-    };
-    for c in text.chars() {
-        if is_digit(c) {
-            run.push(c);
-        } else {
-            flush(&run, &mut out);
-            run.clear();
-            out.push(c);
-        }
-    }
-    flush(&run, &mut out);
-    out
-}
+/// The digit-run masking this viewer applies lives in
+/// the domain crate (`domain::mask_digit_runs`, the
+/// `domain::mask_phone` reveal shape): a wallet or
+/// phone number pasted into a note, reason or payment
+/// reference must not republish through the audit
+/// viewer; shorter runs (amounts, counts, short
+/// references) pass through untouched. It moved to the
+/// domain when the admin bulk-import detail became the
+/// second consumer (admin bulk imports remake) — one
+/// rule, one home.
 
 /// Mask one detail value under its key, recursively.
 /// The key rules (admin audit remake, from the

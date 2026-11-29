@@ -2061,9 +2061,18 @@ pub fn build_app(state: AppState) -> Router {
         .route("/v1/admin/metrics", get(metrics::admin_metrics_handler))
         // Wave 57 — the operator's cross-store bulk-import
         // activity view (the seller history, platform-wide).
+        // Admin bulk imports remake — the list gains the
+        // envelope/filters/summary canon, and one run's
+        // full (masked) report gets its own detail route:
+        // the seller detail is judged by store membership,
+        // so a platform admin could never open a report.
         .route(
             "/v1/admin/bulk-imports",
             get(bulk_import::admin_bulk_imports_handler),
+        )
+        .route(
+            "/v1/admin/bulk-imports/:id",
+            get(bulk_import::admin_bulk_import_detail_handler),
         )
         .route(
             "/v1/admin/analytics",

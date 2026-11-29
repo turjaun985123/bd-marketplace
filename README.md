@@ -2025,6 +2025,113 @@ non-negative value, no ceiling) by review: the domain
 rule gates reading and writing identically, and adding
 a ceiling would invalidate previously stored rows.
 
+**Admin bulk imports remake.** The surface's powers
+census found exactly ONE admin power over imports:
+`GET /v1/admin/bulk-imports`, a bare array of the
+newest runs (limit only — no total, no filters, no
+detail). Everything else import-shaped is either
+another surface's settled door (the taxonomy import,
+`category.import`, is the only AUDITED admin import —
+admin categories remake) or writes no run record at
+all: Facebook imports and bulk-edit batches leave no
+history an admin can open, and exports are
+response-only downloads. Behind the page there is NO
+job system: a bulk import runs synchronously inside
+the seller's HTTP request (the worker never touches
+`bulk_imports`), so there is no queue, no status
+string and no stuck-job state to reap — a run's row is
+written only when it completes, and `created_at` is
+its completion time. The lifecycle's real defect class
+is therefore INVISIBLE failure, in three shapes: a
+fatally malformed sheet (bad header, over the 500-row
+cap, over the 4 MiB body limit) records nothing (the
+settled Wave 57 contract — wave57c pins it); a run
+that dies mid-batch (infra error, disconnect, the
+concurrent-claim race below) leaves its
+already-committed rows applied with NO history row;
+and a run whose every image attach failed still shows
+error_count 0, because image failures live only in the
+report. The remake: the list is now the canon envelope
+{items, total, page, limit, summary} with fail-closed
+filters (store_id, dry_run, has_errors, q over store
+name/slug with LIKE escaping, from/to as Asia/Dhaka
+calendar days, newest/oldest sorts with an id
+tiebreaker; migration 0085 adds the (created_at, id)
+index the cross-store order needs). The summary is
+whole-queue and splits what the old page summed
+together: created/updated count REAL runs only (the
+pre-remake page's headline counted dry-run previews
+as products created), errors count all runs, and two
+clearly-labelled DERIVED figures (facebook_products,
+facebook_stores) count facebook-born PRODUCTS — the
+honest coverage available for a family that records
+no runs. Entries gained actor_user_id (masked-phone
+collisions made actors indistinguishable) and
+store_status. NEW: `GET /v1/admin/bulk-imports/{id}`
+serves one run's full report to a platform admin —
+before, the only detail handler was the seller's,
+judged by store membership, so an admin got a 404 and
+no admin path exposed any row error. The report is
+masked on this read side only: error messages echo
+raw cell values (a phone pasted into a numeric cell
+persists verbatim in storage), so free-text echoes
+(errors, notes, the image error) pass through
+`domain::mask_digit_runs` — promoted from the audit
+module, its second consumer — while the sku stays
+verbatim as the correlation key and the seller's own
+detail keeps serving the stored report byte-identical.
+The detail is a plain admin GET, not reason-gated and
+not view-audited (the report is seller-supplied
+catalogue data the seller already sees — the admin
+orders/content proportionality precedent), and it
+adds image_error_count, the failure class the counts
+cannot express. The takedown seal was re-verified
+end-to-end from this surface and HOLDS: the bulk
+update path refuses a taken-down sku per-row before
+any write (dry runs included), the UPDATE never names
+the takedown columns, sku matching is store-wide so no
+duplicate-visible path exists, and bulk edit + Facebook
+import are sealed by orthogonality/insert-only —
+pinned through the real endpoints in adminimportsb
+(re-import of a taken-down sku errors in the run the
+admin opens; the product stays publicly 404). One
+engine fix landed: two concurrent imports of one store
+(double-click, retry-after-timeout, two staff, the
+demo seed racing a seller) could both preload a sku as
+unclaimed, and the loser's insert hit the
+(store_id, source_ref) unique index as an opaque 500
+that ABORTED the run mid-batch — contradicting the
+module's own "per-row failures never abort" invariant
+and leaving partial products with no history row.
+`insert_product` now maps the unique violation to a
+distinguishable conflict, and the bulk create path
+reloads the claim and re-dispatches through the same
+rules as a preload hit (update / hijack refusal /
+takedown refusal, cap spend refunded), so concurrent
+runs behave exactly as if sequential; a Facebook race
+now surfaces 409 instead of 500 (its batch still rolls
+back whole — it is one transaction by design). Demo
+seed runs are ordinary rows in this list (8 per seed,
+unmarked; their only tells are "-demo" store slugs)
+and DEMO_SEED joins LAUNCH.md's must-be-OFF list.
+**Not built, deliberately:** recording fatal/aborted
+runs (an engine + schema change against the settled
+Wave 57 recording contract — a future wave's call);
+any admin cancel/retry/requeue (there is no job to
+cancel, and the sheet body is not stored, so a requeue
+cannot be constructed — a seller re-upload IS the
+retry, and sku idempotency makes it safe); recording
+Facebook runs or bulk-edit batches at the source (the
+derived product counts are this surface's coverage;
+the Facebook import's plan-cap bypass — it never calls
+the cap the CSV path enforces — is flagged for its own
+surface, not fixed here); any retention pruning of
+bulk_imports (no precedent deletes event rows; an
+owner policy call, like the search log's); and NO
+audit family — the surface has no admin mutation to
+audit, so the registry stands at 54 actions / 18
+families.
+
 **Real (Wave 29):** the notification outbox + a real
 worker. A new workspace crate (`crates/notify`) owns the
 `SmsSender` trait (moved out of `auth.rs`; the OTP path
@@ -5175,7 +5282,7 @@ detail, and a per-product takedown power:
   records are not the platform's to hide); the seller
   product list shows the takedown banner with the full
   reason. Bulk import refuses a taken-down SKU per-row
-  and writes nothing — the export → edit → re-import
+  and writes nothing for that row — the export → edit → re-import
   round-trip (and the demo seed, which imports through
   the same path) cannot resurrect or rewrite a removed
   listing. Creating a promotion for a taken-down product

@@ -1398,6 +1398,46 @@ pub fn mask_phone(phone: &str) -> String {
     format!("{head}****{tail}")
 }
 
+/// Mask digit runs of 7 or more (Latin or Bengali
+/// digits) inside a free-text value, keeping the first
+/// and last three digits — the [`mask_phone`] reveal
+/// shape. A wallet or phone number pasted into a note,
+/// reason, payment reference or CSV cell must not
+/// republish through an admin viewer; shorter runs
+/// (amounts, counts, short references) pass through
+/// untouched. First written for the audit viewer's
+/// detail masking (admin audit remake); promoted here
+/// when the admin bulk-import detail became the second
+/// consumer (admin bulk imports remake) — one rule, one
+/// home, so the two viewers can never drift.
+pub fn mask_digit_runs(text: &str) -> String {
+    fn is_digit(c: char) -> bool {
+        c.is_ascii_digit() || ('\u{09E6}'..='\u{09EF}').contains(&c)
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut run: Vec<char> = Vec::new();
+    let flush = |run: &Vec<char>, out: &mut String| {
+        if run.len() >= 7 {
+            out.extend(run.iter().take(3));
+            out.push_str("****");
+            out.extend(run.iter().skip(run.len() - 3));
+        } else {
+            out.extend(run.iter());
+        }
+    };
+    for c in text.chars() {
+        if is_digit(c) {
+            run.push(c);
+        } else {
+            flush(&run, &mut out);
+            run.clear();
+            out.push(c);
+        }
+    }
+    flush(&run, &mut out);
+    out
+}
+
 /// Minimum payout a seller may request, in poisha (500 taka). A
 /// platform rule, not a per-seller setting: small payouts cost more
 /// to process (mobile-banking fees, manual review) than they are
@@ -5540,6 +5580,34 @@ pub fn validate_audit_list_sort(sort: Option<&str>) -> Result<AuditSort, &'stati
     }
 }
 
+/// Sort orders for the admin bulk-import list (admin
+/// bulk imports remake). `Newest` is the pre-remake
+/// behaviour and the default; `Oldest` reads the queue
+/// from its beginning. The API layer maps each variant
+/// to a fixed ORDER BY fragment with an id tiebreaker —
+/// user input never reaches the SQL text (the
+/// [`AuditSort`] pattern).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkImportSort {
+    Newest,
+    Oldest,
+}
+
+/// Validate an admin bulk-import `sort` parameter
+/// (admin bulk imports remake): absent means
+/// [`BulkImportSort::Newest`]; an unknown value is an
+/// error naming the allowed set, in the style of
+/// [`validate_audit_list_sort`].
+pub fn validate_bulk_import_list_sort(
+    sort: Option<&str>,
+) -> Result<BulkImportSort, &'static str> {
+    match sort {
+        None | Some("newest") => Ok(BulkImportSort::Newest),
+        Some("oldest") => Ok(BulkImportSort::Oldest),
+        Some(_) => Err("sort must be one of: newest, oldest"),
+    }
+}
+
 /// Maximum length of a platform announcement, in
 /// characters (admin notifications remake). An
 /// announcement body is an SMS: 480 characters is a few
@@ -9040,7 +9108,11 @@ pub fn write_csv(rows: &[Vec<String>]) -> String {
 
 /// One field-level problem with a bulk row. `message` is
 /// bilingual like every seller-facing string in the API.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+/// Deserialize is derived so the admin bulk-import
+/// detail can round-trip the stored report through the
+/// typed shape before masking it (admin bulk imports
+/// remake) — the seller's stored JSON is never rewritten.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BulkFieldError {
     pub field: String,
     pub message: String,
@@ -14211,6 +14283,48 @@ mod tests {
         assert_eq!(mask_search_term("1234567"), "123****567");
         // Bengali digits are digits too.
         assert_eq!(mask_search_term("০১৭১২৩৪৫৬৭৮"), "০১৭****৬৭৮");
+    }
+
+    #[test]
+    fn digit_run_masking_rules() {
+        // Short runs (amounts, counts, years) pass
+        // through untouched, as does plain prose.
+        assert_eq!(mask_digit_runs("price 5000 poisha"), "price 5000 poisha");
+        assert_eq!(mask_digit_runs("no digits at all"), "no digits at all");
+        assert_eq!(mask_digit_runs("123456"), "123456");
+        // A run of exactly 7 is the floor: first three,
+        // ****, last three.
+        assert_eq!(mask_digit_runs("1234567"), "123****567");
+        // A phone pasted into free text is masked in
+        // place; the surrounding prose survives.
+        assert_eq!(
+            mask_digit_runs("'01712345678' is not a whole number"),
+            "'017****678' is not a whole number"
+        );
+        // Bengali digits mask the same way.
+        assert_eq!(mask_digit_runs("০১৭১২৩৪৫৬৭৮"), "০১৭****৬৭৮");
+        // Two runs in one string mask independently.
+        assert_eq!(
+            mask_digit_runs("01712345678 and 01987654321"),
+            "017****678 and 019****321"
+        );
+    }
+
+    #[test]
+    fn bulk_import_list_sort_validation() {
+        assert_eq!(
+            validate_bulk_import_list_sort(None),
+            Ok(BulkImportSort::Newest)
+        );
+        assert_eq!(
+            validate_bulk_import_list_sort(Some("newest")),
+            Ok(BulkImportSort::Newest)
+        );
+        assert_eq!(
+            validate_bulk_import_list_sort(Some("oldest")),
+            Ok(BulkImportSort::Oldest)
+        );
+        assert!(validate_bulk_import_list_sort(Some("random")).is_err());
     }
 
     #[test]

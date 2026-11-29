@@ -238,7 +238,10 @@ async fn wave57o_admin_sees_cross_store_import_activity_masked() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "admin list: {entries}");
-    let list = entries.as_array().expect("entries");
+    // Admin bulk imports remake: the list is now the
+    // envelope {items, total, page, limit, summary} —
+    // the entry assertions below are unchanged.
+    let list = entries["items"].as_array().expect("entries");
     assert_eq!(list.len(), 1, "{entries}");
     let entry = &list[0];
     assert_eq!(entry["id"], json!(import_id));
