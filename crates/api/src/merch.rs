@@ -1833,12 +1833,19 @@ pub async fn get_collection_by_slug(pool: &PgPool, slug: &str) -> Result<Collect
 /// applies the storefront visibility rule (active product in
 /// an active store, not taken down by the platform); the
 /// admin form passes false so the picker shows exactly what
-/// was picked, drafts included.
+/// was picked, drafts included. `now` is the instant flash
+/// prices resolve against: every present-time caller passes
+/// the real clock; the home feed builder passes its own
+/// instant, so an admin preview at a scheduled instant sees
+/// the collection badges that instant will carry (admin home
+/// preview remake — before, this loader read the real clock
+/// itself and the preview's collection badges leaked it).
 pub async fn load_collection_products(
     pool: &PgPool,
     collection_id: Uuid,
     public_only: bool,
     limit: Option<i64>,
+    now: DateTime<Utc>,
 ) -> Result<Vec<Product>, ApiError> {
     let visibility = if public_only {
         "AND p.status = 'active' AND s.status = 'active' AND p.admin_hidden_at IS NULL"
@@ -1862,7 +1869,7 @@ pub async fn load_collection_products(
     .into_iter()
     .map(with_stock_status)
     .collect();
-    attach_flash_prices(pool, &mut products, Utc::now()).await?;
+    attach_flash_prices(pool, &mut products, now).await?;
     Ok(products)
 }
 
@@ -1872,7 +1879,8 @@ pub async fn collection_detail(
     pool: &PgPool,
     collection: Collection,
 ) -> Result<CollectionDetail, ApiError> {
-    let products = load_collection_products(pool, collection.id, false, None).await?;
+    let products =
+        load_collection_products(pool, collection.id, false, None, Utc::now()).await?;
     Ok(CollectionDetail {
         collection,
         products,
@@ -1893,6 +1901,7 @@ pub async fn get_admin_collection(
         id,
         false,
         Some(COLLECTION_DETAIL_PRODUCT_LIMIT),
+        Utc::now(),
     )
     .await?;
     // The per-member visibility flag: the same triple the
@@ -1955,7 +1964,8 @@ pub async fn public_collection_by_slug(
     if !collection.is_active {
         return Err(ApiError::not_found("collection not found"));
     }
-    let products = load_collection_products(pool, collection.id, true, None).await?;
+    let products =
+        load_collection_products(pool, collection.id, true, None, Utc::now()).await?;
     Ok(CollectionDetail {
         collection,
         products,
@@ -4073,14 +4083,27 @@ pub struct HomeFeed {
     pub featured_stores: Vec<FeaturedStore>,
 }
 
-/// Load one no-bind rail of public products through the
-/// shared materialisation and attach flash prices. The SQL
-/// is a complete SELECT over the shared columns; callers
-/// supply their ordering (and any WHERE) as part of it.
-async fn load_rail(pool: &PgPool, sql: &str, now: DateTime<Utc>) -> Result<Vec<Product>, ApiError> {
-    let mut products: Vec<Product> = sqlx::query_as(sql)
-        .fetch_all(pool)
-        .await
+/// Load one rail of public products through the shared
+/// materialisation and attach flash prices. The SQL is a
+/// complete SELECT over the shared columns; callers supply
+/// their ordering (and any WHERE) as part of it. `now` is
+/// the instant flash prices resolve against. `bind_now` is
+/// the same instant bound as `$1` for a rail whose WHERE
+/// evaluates a window (the promoted rail): the other rails
+/// pass None, because Postgres refuses a bind parameter
+/// their SQL never references.
+async fn load_rail(
+    pool: &PgPool,
+    sql: &str,
+    now: DateTime<Utc>,
+    bind_now: Option<DateTime<Utc>>,
+) -> Result<Vec<Product>, ApiError> {
+    let rows = if let Some(instant) = bind_now {
+        sqlx::query_as(sql).bind(instant).fetch_all(pool).await
+    } else {
+        sqlx::query_as(sql).fetch_all(pool).await
+    };
+    let mut products: Vec<Product> = rows
         .map_err(|e| ApiError::internal("load home rail", e))?
         .into_iter()
         .map(with_stock_status)
@@ -4151,14 +4174,19 @@ pub async fn load_categories(pool: &PgPool, limit: i64) -> Result<Vec<HomeCatego
 /// preview (`GET /v1/admin/home-preview?at=`) renders exactly
 /// what the public feed will show at a scheduled instant,
 /// through this same builder: banner visibility, the live
-/// sale and the rails' flash prices all resolve against
-/// `now`. (Collection sections attach flash prices through
-/// the shared loader, which reads the real clock — a preview
-/// nuance confined to collection cards' sale badges. Sold
-/// counts and ratings are ledger facts, not functions of the
-/// instant; the promoted flag inside the shared product
-/// columns reads the database clock, as it does on every
-/// surface.)
+/// sale, the promoted rail's membership and every flash
+/// price (the rails', the flash section's and the collection
+/// sections', through the shared loader's threaded instant)
+/// all resolve against `now`. (Admin home preview remake:
+/// collection badges and the promoted rail's window used to
+/// read the real/database clock instead — both leaks are
+/// closed. What still does not move with the instant is
+/// ledger state, by nature: sold counts and ratings are
+/// current aggregates, collection/rail membership is the
+/// current catalogue, and the `is_promoted` flag inside the
+/// shared product columns reads the database clock, as it
+/// does on every surface — only the promoted rail's
+/// membership is the feed's own window to resolve.)
 pub async fn build_home_feed(pool: &PgPool, now: DateTime<Utc>) -> Result<HomeFeed, ApiError> {
     // Banners visible at `now`: the domain's
     // `banner_is_visible` rule in SQL form.
@@ -4209,6 +4237,7 @@ pub async fn build_home_feed(pool: &PgPool, now: DateTime<Utc>) -> Result<HomeFe
             collection.id,
             true,
             Some(HOME_COLLECTION_PRODUCT_LIMIT),
+            now,
         )
         .await?;
         collections.push(HomeCollectionSection {
@@ -4228,6 +4257,7 @@ pub async fn build_home_feed(pool: &PgPool, now: DateTime<Utc>) -> Result<HomeFe
              ORDER BY p.created_at DESC LIMIT {HOME_RAIL_LIMIT}"
         ),
         now,
+        None,
     )
     .await?;
     let top_rated = load_rail(
@@ -4240,6 +4270,7 @@ pub async fn build_home_feed(pool: &PgPool, now: DateTime<Utc>) -> Result<HomeFe
              p.created_at DESC LIMIT {HOME_RAIL_LIMIT}"
         ),
         now,
+        None,
     )
     .await?;
     let mut best_sellers = load_rail(
@@ -4251,6 +4282,7 @@ pub async fn build_home_feed(pool: &PgPool, now: DateTime<Utc>) -> Result<HomeFe
              ORDER BY sold_count DESC, p.created_at DESC LIMIT {HOME_RAIL_LIMIT}"
         ),
         now,
+        None,
     )
     .await?;
     // A best-sellers rail of products nobody has bought is a
@@ -4265,10 +4297,11 @@ pub async fn build_home_feed(pool: &PgPool, now: DateTime<Utc>) -> Result<HomeFe
              WHERE p.status = 'active' AND s.status = 'active' AND p.admin_hidden_at IS NULL \
                AND EXISTS (SELECT 1 FROM promotions pr \
                            WHERE pr.product_id = p.id AND pr.status = 'active' \
-                             AND pr.starts_at <= now() AND pr.ends_at > now()) \
+                             AND pr.starts_at <= $1 AND pr.ends_at > $1) \
              ORDER BY p.created_at DESC LIMIT {HOME_RAIL_LIMIT}"
         ),
         now,
+        Some(now),
     )
     .await?;
 

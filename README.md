@@ -4545,6 +4545,66 @@ the sale price itself is never re-validated against a
 later base-price edit (the write-time rule is the
 guarantee).
 
+**Admin home preview remake (admin-remake surface 24,
+the last surface of the admin remake program; 15 analysis
+agents):** the fidelity census came back clean at the
+architecture level — the preview handler calls the same
+`build_home_feed` builder as the public home with the
+instant handed in, so there is no parallel derivation to
+drift — but the instant did not reach two places inside
+the builder, and both are fixed: collection sections
+attached flash prices through the shared loader reading
+the real clock (the loader now takes the instant as a
+parameter; every present-time caller passes the real
+clock, the builder passes its own), and the promoted
+rail's membership EXISTS read the database clock in SQL
+(it now binds the builder's instant). Everything else
+that ignores the instant is ledger state by nature, and
+the page now says so instead of implying otherwise:
+taxonomy, category tiles, collection/rail membership,
+featured stores, sold counts and ratings are always the
+current catalogue — they have no as-of state. The page
+itself is rebuilt to the remake standard and to the
+storefront's own section order (banners → taxonomy →
+category tiles → flash sale → collections → rails →
+featured stores), with identities instead of bare counts:
+per-banner position and window, taxonomy names and
+subtree counts, collection and rail product titles in
+feed order, featured-store names. Annotations the old
+page could not make: an empty collection rail and a live
+sale whose items are all taken down are both invisible
+to buyers, and the preview now says that instead of
+presenting them as live content; a cap-exhausted flash
+item shows that it sells at the regular price rather
+than printing its dead sale price. The old overclaim
+("the admin sees exactly what shoppers will see") is
+replaced with the honest framing: this is a structured
+summary of the feed data, not the storefront rendering;
+the feed is global (no personalization in it), while
+the signed-in home page adds per-visitor strips below
+the feed (follows, For you, Recently viewed) that are
+not previewed; and the public feed's 30-second cache
+means buyers can briefly lag the preview after an edit.
+Per-section deep links to the owning surfaces, the
+two-tier error/retry pattern and the cold-load skeleton
+complete the house pattern. Deliberately NOT done: no
+migration, no audit family (the surface is read-only —
+correctly), no new endpoint; the `is_promoted` card flag
+inside the shared product columns still reads the
+database clock on every surface, this one included —
+only the promoted rail's membership was the feed's own
+window to fix. New pins (adminhome.rs, adminhomeb.rs):
+the gates (anon 401, buyer/seller 403, API key 403);
+preview-without-`at` equals the public feed payload
+whole, banner cap and order included; a future banner
+and a future sale resolve at their instants; the
+promoted rail and the collection flash badges resolve
+at the previewed instant in both directions (the two
+leak regressions); a taken-down product is absent from
+the preview's collections and rails; and a live sale
+with all items taken down still resolves with zero
+items — the contract the page's annotation states.
+
 Wave 53 (discovery & facets — the Shopify-parity program
 continues):
 
@@ -8961,8 +9021,9 @@ defect OUTSIDE the surface itself.
   set is stored first and only stale keys are deleted;
   and the home-preview page now reads the `?at=` deep
   link the banners page has always sent (it landed on
-  "now" before — the preview surface's own remake is
-  still queued; this is the minimal cross-surface fix).
+  "now" before — the preview surface's own remake has
+  since landed as surface 24; this was the minimal
+  cross-surface fix at the time).
 - **Deliberately NOT done.** Banner delete stays a hard
   delete (platform-owned ephemeral copy; the
   category-delete precedent) — it is now audited with a
