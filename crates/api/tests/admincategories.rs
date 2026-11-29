@@ -108,7 +108,7 @@ async fn login_admin(app: &Router, pool: &PgPool, phone: &str) -> String {
 /// `categories` — the taxonomy seed is shared reference
 /// data (see the module doc).
 async fn test_app() -> Option<(Router, PgPool)> {
-let database_url=<redacted>
+    let database_url = match std::env::var("DATABASE_URL") {
         Ok(url) if !url.is_empty() => url,
         _ => {
             eprintln!("DATABASE_URL not set — skipping admin categories tests");
