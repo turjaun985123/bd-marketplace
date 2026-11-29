@@ -20,7 +20,13 @@
 //!   product stays free-text with `category_id` NULL: the
 //!   taxonomy curates, it does not gatekeep.
 //! - The Wave 56 backfill migration applied the same
-//!   resolution rule once, at migration time.
+//!   exact-match idea once, at migration time — with two
+//!   deliberate differences from the live rule: it did
+//!   not filter to active nodes, and it linked only
+//!   when EXACTLY ONE candidate matched (an ambiguous
+//!   label stayed unlinked rather than taking the
+//!   first in display order). (Admin categories remake
+//!   docs correction: the two were never identical.)
 //!
 //! COMPATIBILITY. The legacy surfaces are byte-identical:
 //! `GET /v1/categories` still returns the free-text
@@ -42,11 +48,28 @@
 //! `category.reorder` / `category.merge` /
 //! `category.import`). Deletes are guarded by the domain
 //! rule: children or linked products block with a bilingual
-//! 409 naming the counts; merge is the bulk alternative
+//! 409 naming the blocking count (children are reported
+//! before products when both exist); merge is the bulk alternative
 //! (products re-link, children re-root, then the source
 //! goes). Depth is capped at 3 and reparenting can never
 //! cycle — both validated over the freshly loaded tree
 //! inside the write transaction.
+//!
+//! ADMIN CATEGORIES REMAKE. Every write transaction now
+//! opens by taking a transaction-scoped advisory lock
+//! (`lock_category_writes`): the invariants are whole-tree
+//! properties, and two concurrent writes validating
+//! against each other's snapshots could jointly break
+//! them. A no-op update is a 409 writing nothing; merge
+//! loads its endpoints before validating (unknown ids
+//! 404); the merge audit detail names the source slug and
+//! the update detail records a slug rename's old/new
+//! values; the import audit detail carries the slug list
+//! it wrote. The admin list carries a whole-taxonomy
+//! summary and fail-closed search/status/featured
+//! filters; the detail adds the node's path and audit
+//! history; the drill-in orders by (created_at, id) and
+//! accepts a product-status filter.
 
 use std::collections::HashMap;
 
@@ -61,7 +84,7 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::admin::require_admin;
-use crate::audit::record_admin_action;
+use crate::audit::{list_audit_for_target, record_admin_action, AdminAuditEntry};
 use crate::auth::{authenticate_optional, AuthUser};
 use crate::media;
 use crate::merch;
@@ -525,11 +548,60 @@ pub struct CategoryAdminView {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Whole-taxonomy counts riding the admin list (admin
+/// categories remake): computed over EVERY node, never
+/// over the filtered items — the summary describes the
+/// taxonomy; `items`/`total` are the (possibly filtered)
+/// view of it.
+#[derive(Debug, Serialize)]
+pub struct CategoryAdminSummary {
+    pub total: i64,
+    pub active: i64,
+    pub inactive: i64,
+    pub featured: i64,
+    pub roots: i64,
+    pub leaves: i64,
+    pub with_products: i64,
+    pub max_depth: i64,
+}
+
+/// Summarise a full set of admin views (the unfiltered
+/// taxonomy) into the list summary block.
+fn summarize_categories(views: &[CategoryAdminView]) -> CategoryAdminSummary {
+    CategoryAdminSummary {
+        total: views.len() as i64,
+        active: views.iter().filter(|view| view.is_active).count() as i64,
+        inactive: views.iter().filter(|view| !view.is_active).count() as i64,
+        featured: views.iter().filter(|view| view.is_featured).count() as i64,
+        roots: views.iter().filter(|view| view.depth <= 1).count() as i64,
+        leaves: views.iter().filter(|view| view.child_count == 0).count() as i64,
+        with_products: views
+            .iter()
+            .filter(|view| view.product_count > 0)
+            .count() as i64,
+        max_depth: views.iter().map(|view| view.depth).max().unwrap_or(0),
+    }
+}
+
 /// One page of admin category views.
 #[derive(Debug, Serialize)]
 pub struct CategoryAdminList {
     pub items: Vec<CategoryAdminView>,
     pub total: i64,
+    pub summary: CategoryAdminSummary,
+}
+
+/// The admin detail for one category (admin categories
+/// remake): the flat admin view plus the node's breadcrumb
+/// path (root first, from the FULL row set — an inactive
+/// ancestor still appears, as it does on product views)
+/// and the node's recent audit history.
+#[derive(Debug, Serialize)]
+pub struct AdminCategoryDetail {
+    #[serde(flatten)]
+    pub category: CategoryAdminView,
+    pub path: Vec<CategoryPathEntry>,
+    pub audit_entries: Vec<AdminAuditEntry>,
 }
 
 /// Build admin views for a row set, in tree display order
@@ -617,18 +689,57 @@ pub async fn admin_view(pool: &PgPool, id: Uuid) -> Result<CategoryAdminView, Ap
 /// is the one expected failure, and it is a friendly
 /// bilingual 409, never a 500. (Writes pre-check the slug
 /// inside their transaction; this is the race backstop.)
+/// A foreign-key violation (23503) is likewise a 409: the
+/// live case is a delete whose guard passed and then lost
+/// a race with a product create linking into the node
+/// (product writes are not taxonomy writes and do not take
+/// the taxonomy lock below) — the honest answer is "in
+/// use, retry", not a 500 (admin categories remake).
 fn category_write_error(context: &'static str, err: sqlx::Error) -> ApiError {
-    let unique = err
+    let code = err
         .as_database_error()
-        .is_some_and(|db| db.code().as_deref() == Some("23505"));
-    if unique {
-        ApiError::conflict(
+        .and_then(|db| db.code().map(|code| code.into_owned()));
+    match code.as_deref() {
+        Some("23505") => ApiError::conflict(
             "a category with this slug already exists — \
              এই স্লাগে ইতিমধ্যে একটি ক্যাটাগরি আছে",
-        )
-    } else {
-        ApiError::internal(context, err)
+        ),
+        Some("23503") => ApiError::conflict(
+            "the category is linked from somewhere else — \
+             ক্যাটাগরিটি অন্য কোথাও যুক্ত আছে",
+        ),
+        _ => ApiError::internal(context, err),
     }
+}
+
+/// Serialise every taxonomy write (admin categories
+/// remake). The tree invariants (no cycles, depth ≤ 3,
+/// slug uniqueness) are properties of the WHOLE tree, and
+/// every write validates against a whole-tree snapshot
+/// loaded inside its transaction — under READ COMMITTED
+/// two concurrent writes can each validate against a
+/// snapshot the other is about to invalidate (two
+/// reparents that jointly form a cycle, a delete racing
+/// a reparent into the deleted node). There is no single
+/// pre-existing row every write could lock (a create's
+/// parent may not exist yet as a lock anchor for the
+/// invariant), so the anchor is a transaction-scoped
+/// advisory lock on a constant key — the flash-sale
+/// pattern (itself the Wave 41 OTP pattern). Taxonomy
+/// writes are rare admin operations; serialising them
+/// costs nothing and makes each transaction's validation
+/// authoritative. Taken as the first statement of every
+/// category write transaction; it releases at
+/// commit/rollback and never leaks across requests.
+async fn lock_category_writes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), ApiError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind("category_taxonomy")
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| ApiError::internal("lock category writes", e))?;
+    Ok(())
 }
 
 /// Refuse a slug another node already owns (inside the
@@ -657,11 +768,15 @@ async fn ensure_slug_free(
 
 // Create
 
-/// The admin's create-category payload.
+/// The admin's create-category payload. `slug`/`name_en`
+/// are `Option` so a missing or null field reaches the
+/// domain validators and fails as the standard JSON 400
+/// instead of a plain-text extractor rejection (the
+/// banners/collections pattern, admin categories remake).
 #[derive(Debug, Deserialize)]
 pub struct CreateCategoryInput {
-    pub slug: String,
-    pub name_en: String,
+    pub slug: Option<String>,
+    pub name_en: Option<String>,
     pub name_bn: Option<String>,
     pub parent_id: Option<Uuid>,
     pub icon_key: Option<String>,
@@ -679,16 +794,20 @@ pub async fn create_category(
     input: CreateCategoryInput,
 ) -> Result<CategoryAdminView, ApiError> {
     let pool = state.require_pool()?;
-    let slug = domain::validate_category_slug(&input.slug).map_err(ApiError::bad_request)?;
-    let (name_en, name_bn) =
-        domain::validate_category_names(&input.name_en, input.name_bn.as_deref())
-            .map_err(ApiError::bad_request)?;
+    let slug = domain::validate_category_slug(input.slug.as_deref().unwrap_or(""))
+        .map_err(ApiError::bad_request)?;
+    let (name_en, name_bn) = domain::validate_category_names(
+        input.name_en.as_deref().unwrap_or(""),
+        input.name_bn.as_deref(),
+    )
+    .map_err(ApiError::bad_request)?;
     let icon_key =
         domain::validate_category_icon(input.icon_key.as_deref()).map_err(ApiError::bad_request)?;
     let mut tx = pool
         .begin()
         .await
         .map_err(|e| ApiError::internal("begin category create", e))?;
+    lock_category_writes(&mut tx).await?;
     let rows = load_taxonomy_rows(&mut *tx).await?;
     let flats = rows_to_flat(&rows);
     domain::validate_category_parent(
@@ -753,9 +872,13 @@ pub struct UpdateCategoryInput {
 /// Patch a category, audited as `category.update` with the
 /// CHANGED KEY NAMES in the detail (the settings-audit
 /// pattern: the log names what moved, never values an
-/// auditor does not need). The merged row passes the same
-/// validation as a create; a reparent is validated over the
-/// whole tree inside the write transaction.
+/// auditor does not need) — plus `slug_from`/`slug_to`
+/// when the slug moved, the one value an auditor DOES
+/// need (a slug is a public URL; admin categories remake).
+/// A patch that changes nothing is a 409 and writes
+/// nothing. The merged row passes the same validation as
+/// a create; a reparent is validated over the whole tree
+/// inside the write transaction.
 pub async fn update_category(
     state: &AppState,
     admin_id: Uuid,
@@ -767,6 +890,7 @@ pub async fn update_category(
         .begin()
         .await
         .map_err(|e| ApiError::internal("begin category update", e))?;
+    lock_category_writes(&mut tx).await?;
     let existing = load_category(&mut *tx, id).await?;
     let rows = load_taxonomy_rows(&mut *tx).await?;
     let flats = rows_to_flat(&rows);
@@ -826,10 +950,20 @@ pub async fn update_category(
         changed_keys.push("is_featured");
     }
 
+    // A patch that changes nothing is refused (admin
+    // categories remake, the mutation canon): the pre-
+    // remake write bumped `updated_at` and audited an
+    // empty `changed_keys` for a save that moved nothing.
+    if changed_keys.is_empty() {
+        return Err(ApiError::conflict(
+            "the patch changes nothing — এই হালনাগাদে কিছুই বদলায়নি",
+        ));
+    }
+
     if slug != existing.slug {
         ensure_slug_free(&mut tx, &slug, Some(id)).await?;
     }
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE categories SET slug = $2, name_en = $3, name_bn = $4, parent_id = $5, \
          icon_key = $6, sort_order = $7, is_active = $8, is_featured = $9, \
          updated_at = now() WHERE id = $1",
@@ -846,13 +980,28 @@ pub async fn update_category(
     .execute(&mut *tx)
     .await
     .map_err(|e| category_write_error("update category", e))?;
+    if updated.rows_affected() == 0 {
+        return Err(ApiError::not_found(
+            "category not found — ক্যাটাগরিটি পাওয়া যায়নি",
+        ));
+    }
+    // The detail keeps the settings pattern (changed key
+    // NAMES) and, when the slug moved, also records the
+    // old and new values: a slug is the node's public URL,
+    // and a rename the log could not reconstruct would be
+    // untraceable (admin categories remake).
+    let mut detail = serde_json::json!({ "changed_keys": changed_keys });
+    if slug != existing.slug {
+        detail["slug_from"] = serde_json::json!(existing.slug);
+        detail["slug_to"] = serde_json::json!(slug);
+    }
     record_admin_action(
         &mut *tx,
         admin_id,
         "category.update",
         "category",
         Some(&id.to_string()),
-        Some(serde_json::json!({ "changed_keys": changed_keys })),
+        Some(detail),
     )
     .await?;
     tx.commit()
@@ -877,6 +1026,7 @@ pub async fn delete_category(
         .begin()
         .await
         .map_err(|e| ApiError::internal("begin category delete", e))?;
+    lock_category_writes(&mut tx).await?;
     let existing = load_category(&mut *tx, id).await?;
     let child_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*)::bigint FROM categories WHERE parent_id = $1")
@@ -891,11 +1041,16 @@ pub async fn delete_category(
             .await
             .map_err(|e| ApiError::internal("count category products", e))?;
     domain::validate_category_delete(child_count, product_count).map_err(ApiError::conflict)?;
-    sqlx::query("DELETE FROM categories WHERE id = $1")
+    let deleted = sqlx::query("DELETE FROM categories WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| ApiError::internal("delete category", e))?;
+        .map_err(|e| category_write_error("delete category", e))?;
+    if deleted.rows_affected() == 0 {
+        return Err(ApiError::not_found(
+            "category not found — ক্যাটাগরিটি পাওয়া যায়নি",
+        ));
+    }
     record_admin_action(
         &mut *tx,
         admin_id,
@@ -948,10 +1103,25 @@ pub async fn reorder_categories(
              রিঅর্ডারে ১ থেকে {MAX_REORDER_ITEMS}টি ক্যাটাগরি থাকতে হবে"
         )));
     }
+    // A duplicated id would apply twice (last write wins)
+    // and inflate the audited count (admin categories
+    // remake); refuse the document instead.
+    let mut seen: Vec<Uuid> = Vec::with_capacity(input.items.len());
+    for item in &input.items {
+        if seen.contains(&item.id) {
+            return Err(ApiError::bad_request(format!(
+                "the reorder names category {} twice — \
+                 রিঅর্ডারে {} ক্যাটাগরিটি দুইবার আছে",
+                item.id, item.id
+            )));
+        }
+        seen.push(item.id);
+    }
     let mut tx = pool
         .begin()
         .await
         .map_err(|e| ApiError::internal("begin category reorder", e))?;
+    lock_category_writes(&mut tx).await?;
     for item in &input.items {
         let result = sqlx::query(
             "UPDATE categories SET sort_order = $2, updated_at = now() WHERE id = $1",
@@ -983,7 +1153,12 @@ pub async fn reorder_categories(
     let rows = load_taxonomy_rows(pool).await?;
     let items = admin_views(pool, &rows).await?;
     let total = items.len() as i64;
-    Ok(CategoryAdminList { items, total })
+    let summary = summarize_categories(&items);
+    Ok(CategoryAdminList {
+        items,
+        total,
+        summary,
+    })
 }
 
 // Merge
@@ -1022,16 +1197,21 @@ pub async fn merge_category(
         .begin()
         .await
         .map_err(|e| ApiError::internal("begin category merge", e))?;
+    lock_category_writes(&mut tx).await?;
     let rows = load_taxonomy_rows(&mut *tx).await?;
     let flats = rows_to_flat(&rows);
+    // Existence before domain validation (admin categories
+    // remake): an unknown source or target is a 404, like
+    // every other load in this module — the pre-remake
+    // order surfaced it as a validation 400.
+    let source = load_category(&mut *tx, source_id).await?;
+    let target = load_category(&mut *tx, input.target_id).await?;
     domain::validate_category_merge(
         &flats,
         &source_id.to_string(),
         &input.target_id.to_string(),
     )
     .map_err(ApiError::bad_request)?;
-    let source = load_category(&mut *tx, source_id).await?;
-    let target = load_category(&mut *tx, input.target_id).await?;
     let products = sqlx::query(
         "UPDATE products SET category_id = $1, \
          category = CASE WHEN category = $3 THEN $4 ELSE category END \
@@ -1052,11 +1232,16 @@ pub async fn merge_category(
     .execute(&mut *tx)
     .await
     .map_err(|e| ApiError::internal("merge category children", e))?;
-    sqlx::query("DELETE FROM categories WHERE id = $1")
+    let deleted = sqlx::query("DELETE FROM categories WHERE id = $1")
         .bind(source_id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| ApiError::internal("delete merged category", e))?;
+        .map_err(|e| category_write_error("delete merged category", e))?;
+    if deleted.rows_affected() == 0 {
+        return Err(ApiError::not_found(
+            "category not found — ক্যাটাগরিটি পাওয়া যায়নি",
+        ));
+    }
     record_admin_action(
         &mut *tx,
         admin_id,
@@ -1064,6 +1249,7 @@ pub async fn merge_category(
         "category",
         Some(&source_id.to_string()),
         Some(serde_json::json!({
+            "source_slug": source.slug,
             "target_slug": target.slug,
             "products_moved": products.rows_affected(),
             "children_moved": children.rows_affected(),
@@ -1091,7 +1277,12 @@ pub async fn merge_category(
 pub struct TaxonomyPortRow {
     pub slug: Option<String>,
     pub parent_slug: Option<String>,
-    pub name_en: String,
+    /// `Option` so a row missing its English name reaches
+    /// the bilingual domain validator as a JSON 400
+    /// instead of dying as a plain-text extractor
+    /// rejection (admin categories remake). Exports
+    /// always emit `Some`.
+    pub name_en: Option<String>,
     pub name_bn: Option<String>,
     pub icon_key: Option<String>,
     pub sort_order: Option<i32>,
@@ -1106,10 +1297,12 @@ pub struct TaxonomyExport {
 }
 
 /// The import document (same row shape as the export, so
-/// an export feeds straight back in).
+/// an export feeds straight back in). `categories` is
+/// `Option` so a document missing the array reaches the
+/// bilingual size validation (admin categories remake).
 #[derive(Debug, Deserialize)]
 pub struct ImportTaxonomyInput {
-    pub categories: Vec<TaxonomyPortRow>,
+    pub categories: Option<Vec<TaxonomyPortRow>>,
 }
 
 /// What an import did.
@@ -1150,7 +1343,7 @@ pub async fn export_taxonomy(pool: &PgPool) -> Result<TaxonomyExport, ApiError> 
                     .parent_id
                     .and_then(|parent| slug_by_id.get(&parent.to_string()).copied())
                     .map(str::to_string),
-                name_en: row.name_en.clone(),
+                name_en: Some(row.name_en.clone()),
                 name_bn: row.name_bn.clone(),
                 icon_key: Some(row.icon_key.clone()),
                 sort_order: Some(row.sort_order),
@@ -1189,7 +1382,8 @@ pub async fn import_taxonomy(
     input: ImportTaxonomyInput,
 ) -> Result<TaxonomyImportReport, ApiError> {
     let pool = state.require_pool()?;
-    if input.categories.is_empty() || input.categories.len() > MAX_IMPORT_ROWS {
+    let categories = input.categories.unwrap_or_default();
+    if categories.is_empty() || categories.len() > MAX_IMPORT_ROWS {
         return Err(ApiError::bad_request(format!(
             "an import carries between 1 and {MAX_IMPORT_ROWS} categories — \
              ইমপোর্টে ১ থেকে {MAX_IMPORT_ROWS}টি ক্যাটাগরি থাকতে হবে"
@@ -1197,18 +1391,18 @@ pub async fn import_taxonomy(
     }
     // Normalise + validate every row before any write.
     let mut pending: Vec<PendingImport> = Vec::new();
-    for row in &input.categories {
+    for row in &categories {
+        let name_en_raw = row.name_en.as_deref().unwrap_or("");
         let slug = match row.slug.as_deref() {
             Some(raw) if !raw.trim().is_empty() => {
                 domain::validate_category_slug(raw).map_err(ApiError::bad_request)?
             }
             _ => {
-                let derived = domain::slugify_category_name(&row.name_en);
+                let derived = domain::slugify_category_name(name_en_raw);
                 domain::validate_category_slug(&derived).map_err(|_| {
                     ApiError::bad_request(format!(
-                        "cannot derive a slug for category '{}' — give it one — \
-                         '{}' ক্যাটাগরির জন্য স্লাগ তৈরি করা যায়নি — নিজে দিন",
-                        row.name_en, row.name_en
+                        "cannot derive a slug for category '{name_en_raw}' — give it one — \
+                         '{name_en_raw}' ক্যাটাগরির জন্য স্লাগ তৈরি করা যায়নি — নিজে দিন"
                     ))
                 })?
             }
@@ -1220,18 +1414,33 @@ pub async fn import_taxonomy(
             )));
         }
         let (name_en, name_bn) =
-            domain::validate_category_names(&row.name_en, row.name_bn.as_deref())
+            domain::validate_category_names(name_en_raw, row.name_bn.as_deref())
                 .map_err(ApiError::bad_request)?;
         let icon_key = domain::validate_category_icon(row.icon_key.as_deref())
             .map_err(ApiError::bad_request)?;
+        let parent_slug = row
+            .parent_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|parent| !parent.is_empty())
+            .map(str::to_string);
+        // A malformed parent slug is named as malformed
+        // (admin categories remake): the pre-remake code
+        // let it fall through to the merged-tree lookup,
+        // where it surfaced as "unknown parent slug" — a
+        // misdiagnosis, since no stored slug can ever
+        // match a grammar-invalid one.
+        if let Some(parent) = &parent_slug {
+            domain::validate_category_slug(parent).map_err(|_| {
+                ApiError::bad_request(format!(
+                    "parent slug '{parent}' is not a valid slug — \
+                     মূল স্লাগ '{parent}' সঠিক স্লাগ নয়"
+                ))
+            })?;
+        }
         pending.push(PendingImport {
             slug,
-            parent_slug: row
-                .parent_slug
-                .as_deref()
-                .map(str::trim)
-                .filter(|parent| !parent.is_empty())
-                .map(str::to_string),
+            parent_slug,
             name_en,
             name_bn,
             icon_key,
@@ -1245,6 +1454,7 @@ pub async fn import_taxonomy(
         .begin()
         .await
         .map_err(|e| ApiError::internal("begin category import", e))?;
+    lock_category_writes(&mut tx).await?;
     let existing = load_taxonomy_rows(&mut *tx).await?;
     let existing_flats = rows_to_flat(&existing);
     let existing_id_by_slug: HashMap<String, String> = existing
@@ -1384,7 +1594,16 @@ pub async fn import_taxonomy(
         "category.import",
         "category",
         None,
-        Some(serde_json::json!({ "created": created, "updated": updated })),
+        // The slug list rides the audit detail (admin
+        // categories remake): one row still covers the
+        // whole import, but the log now names WHICH nodes
+        // it wrote — the pre-remake `{created, updated}`
+        // counts left a bulk write untraceable.
+        Some(serde_json::json!({
+            "created": created,
+            "updated": updated,
+            "slugs": slugs.clone(),
+        })),
     )
     .await?;
     tx.commit()
@@ -1605,16 +1824,85 @@ pub async fn store_categories_handler(
 
 // Admin handlers (thin; every one behind the admin guard)
 
+/// Query for the admin category list (admin categories
+/// remake). All values arrive as strings and are parsed
+/// in the handler, so a malformed filter is the standard
+/// JSON 400, never a plain-text extractor rejection.
+/// `q` matches slug / English name / Bangla name
+/// (case-insensitive substring, matched in memory over
+/// the loaded views — the taxonomy is small by design and
+/// the match can never become a LIKE-pattern oracle);
+/// `status` is `active` or `inactive`; `featured` is
+/// `true` or `false`. The list is NOT paginated and takes
+/// no sort: its order is the taxonomy's own tree display
+/// order (a parent immediately followed by its children)
+/// and the reorder endpoint is the ordering control.
+#[derive(Debug, Deserialize)]
+pub struct AdminCategoryListQuery {
+    pub q: Option<String>,
+    pub status: Option<String>,
+    pub featured: Option<String>,
+}
+
 pub async fn admin_list_categories_handler(
     State(state): State<AppState>,
     user: AuthUser,
+    Query(query): Query<AdminCategoryListQuery>,
 ) -> Result<Json<CategoryAdminList>, ApiError> {
     require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
+    let status_filter = match query.status.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some("active") => Some(true),
+        Some("inactive") => Some(false),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "status must be active or inactive — \
+                 অবস্থা active বা inactive হতে হবে",
+            ))
+        }
+    };
+    let featured_filter = match query.featured.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "featured must be true or false — \
+                 featured true বা false হতে হবে",
+            ))
+        }
+    };
+    let needle = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_lowercase);
     let rows = load_taxonomy_rows(pool).await?;
-    let items = admin_views(pool, &rows).await?;
+    let views = admin_views(pool, &rows).await?;
+    let summary = summarize_categories(&views);
+    let items: Vec<CategoryAdminView> = views
+        .into_iter()
+        .filter(|view| status_filter.is_none_or(|active| view.is_active == active))
+        .filter(|view| featured_filter.is_none_or(|featured| view.is_featured == featured))
+        .filter(|view| {
+            needle.as_ref().is_none_or(|needle| {
+                view.slug.to_lowercase().contains(needle)
+                    || view.name_en.to_lowercase().contains(needle)
+                    || view
+                        .name_bn
+                        .as_deref()
+                        .is_some_and(|name| name.to_lowercase().contains(needle))
+            })
+        })
+        .collect();
     let total = items.len() as i64;
-    Ok(Json(CategoryAdminList { items, total }))
+    Ok(Json(CategoryAdminList {
+        items,
+        total,
+        summary,
+    }))
 }
 
 pub async fn admin_tree_handler(
@@ -1631,10 +1919,19 @@ pub async fn admin_get_category_handler(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<Uuid>,
-) -> Result<Json<CategoryAdminView>, ApiError> {
+) -> Result<Json<AdminCategoryDetail>, ApiError> {
     require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    Ok(Json(admin_view(pool, id).await?))
+    let category = admin_view(pool, id).await?;
+    let rows = load_taxonomy_rows(pool).await?;
+    let flats = rows_to_flat(&rows);
+    let path = path_entries(&flats, &id.to_string());
+    let audit_entries = list_audit_for_target(pool, "category", &id.to_string(), 20).await?;
+    Ok(Json(AdminCategoryDetail {
+        category,
+        path,
+        audit_entries,
+    }))
 }
 
 pub async fn admin_create_category_handler(
@@ -1687,17 +1984,42 @@ pub async fn admin_merge_category_handler(
 }
 
 /// Query for the admin category-products drill-in.
+/// Every value (admin categories remake) arrives as a
+/// string and is parsed in the handler, so a malformed
+/// page/limit or an unknown status is the standard JSON
+/// 400, never a plain-text extractor rejection.
 #[derive(Debug, Deserialize)]
 pub struct CategoryProductsQuery {
-    pub page: Option<i64>,
-    pub limit: Option<i64>,
+    pub page: Option<String>,
+    pub limit: Option<String>,
+    pub status: Option<String>,
+}
+
+/// Parse one optional pagination parameter (admin
+/// categories remake): absent/blank keeps the default;
+/// a non-numeric value is the bilingual JSON 400.
+fn parse_pagination_param(raw: Option<&str>, field: &str) -> Result<Option<i64>, ApiError> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => value.parse::<i64>().map(Some).map_err(|_| {
+            ApiError::bad_request(format!(
+                "{field} must be a number — {field} একটি সংখ্যা হতে হবে"
+            ))
+        }),
+    }
 }
 
 /// GET /v1/admin/categories/:id/products — every product
 /// linked into the node's SUBTREE, any status (the admin
-/// view: drafts and suspended-store products included, so
-/// the delete guard's count can be inspected, not just
-/// asserted).
+/// view: drafts and suspended-store products included).
+/// Note the count this returns is the SUBTREE's; the
+/// delete guard counts DIRECT links only — that number
+/// is the row's `product_count` on the admin list/detail
+/// (admin categories remake docs correction: the two
+/// were long documented as the same count; they are not).
+/// An optional `status` filter narrows to one product
+/// status. Ordering is newest first with the product id
+/// as tiebreaker, so page boundaries are stable.
 pub async fn admin_category_products_handler(
     State(state): State<AppState>,
     user: AuthUser,
@@ -1706,6 +2028,16 @@ pub async fn admin_category_products_handler(
 ) -> Result<Json<ProductList>, ApiError> {
     require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
+    let status_filter: Option<String> = match query.status.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(status @ ("draft" | "active" | "archived")) => Some(status.to_string()),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "status must be draft, active or archived — \
+                 অবস্থা draft, active বা archived হতে হবে",
+            ))
+        }
+    };
     let rows = load_taxonomy_rows(pool).await?;
     let flats = rows_to_flat(&rows);
     if domain::category_by_id(&flats, &id.to_string()).is_none() {
@@ -1717,12 +2049,17 @@ pub async fn admin_category_products_handler(
         .iter()
         .filter_map(|member| Uuid::parse_str(member).ok())
         .collect();
-    let (page, limit) = clamp_pagination(query.page, query.limit);
+    let (page, limit) = clamp_pagination(
+        parse_pagination_param(query.page.as_deref(), "page")?,
+        parse_pagination_param(query.limit.as_deref(), "limit")?,
+    );
     let offset = (page - 1) * limit;
     let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM products WHERE category_id = ANY($1)",
+        "SELECT COUNT(*)::bigint FROM products \
+         WHERE category_id = ANY($1) AND ($2::text IS NULL OR status = $2)",
     )
     .bind(&ids)
+    .bind(&status_filter)
     .fetch_one(pool)
     .await
     .map_err(|e| ApiError::internal("count category products", e))?;
@@ -1731,9 +2068,11 @@ pub async fn admin_category_products_handler(
          JOIN stores s ON s.id = p.store_id \
          {PRODUCT_RATING_JOIN} \
          WHERE p.category_id = ANY($1) \
-         ORDER BY p.created_at DESC LIMIT $2 OFFSET $3"
+         AND ($2::text IS NULL OR p.status = $2) \
+         ORDER BY p.created_at DESC, p.id DESC LIMIT $3 OFFSET $4"
     ))
     .bind(&ids)
+    .bind(&status_filter)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)

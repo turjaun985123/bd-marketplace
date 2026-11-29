@@ -8300,10 +8300,37 @@ export interface CategoryAdminView {
   updated_at: string;
 }
 
+/**
+ * Whole-taxonomy counts on the admin category list (admin
+ * categories remake): computed over EVERY node, never over
+ * the filtered items.
+ */
+export interface CategoryAdminSummary {
+  total: number;
+  active: number;
+  inactive: number;
+  featured: number;
+  roots: number;
+  leaves: number;
+  with_products: number;
+  max_depth: number;
+}
+
 /** The admin category list envelope (tree display order). */
 export interface CategoryAdminList {
   items: CategoryAdminView[];
   total: number;
+  summary: CategoryAdminSummary;
+}
+
+/**
+ * GET /v1/admin/categories/:id — the admin detail (admin
+ * categories remake): the flat view plus the node's
+ * breadcrumb path and its recent audit history.
+ */
+export interface AdminCategoryDetail extends CategoryAdminView {
+  path: CategoryPathEntry[];
+  audit_entries: AdminAuditEntry[];
 }
 
 /** The admin's create-category payload (Wave 56). */
@@ -8334,11 +8361,31 @@ export interface UpdateCategoryInput {
   is_featured?: boolean;
 }
 
-/** GET /v1/admin/categories — the flat admin list. */
+/**
+ * GET /v1/admin/categories — the flat admin list, with
+ * optional search / status / featured filters (admin
+ * categories remake). The response summary always
+ * describes the whole taxonomy.
+ */
 export function listAdminCategories(
-  token: string
+  token: string,
+  params?: { q?: string; status?: string; featured?: boolean }
 ): Promise<CategoryAdminList> {
-  return call("/v1/admin/categories", { token });
+  const search = new URLSearchParams();
+  if (params?.q) search.set("q", params.q);
+  if (params?.status) search.set("status", params.status);
+  if (params?.featured !== undefined)
+    search.set("featured", String(params.featured));
+  const qs = search.toString();
+  return call(`/v1/admin/categories${qs ? `?${qs}` : ""}`, { token });
+}
+
+/** GET /v1/admin/categories/:id — one category's admin detail. */
+export function getAdminCategory(
+  token: string,
+  id: string
+): Promise<AdminCategoryDetail> {
+  return call(`/v1/admin/categories/${id}`, { token });
 }
 
 /** GET /v1/admin/categories/tree — the full tree, inactive nodes included. */
@@ -8417,11 +8464,12 @@ export function mergeCategory(
 export function getAdminCategoryProducts(
   token: string,
   id: string,
-  params?: { page?: number; limit?: number }
+  params?: { page?: number; limit?: number; status?: string }
 ): Promise<ProductList> {
   const search = new URLSearchParams();
   if (params?.page) search.set("page", String(params.page));
   if (params?.limit) search.set("limit", String(params.limit));
+  if (params?.status) search.set("status", params.status);
   const qs = search.toString();
   return call(`/v1/admin/categories/${id}/products${qs ? `?${qs}` : ""}`, {
     token,

@@ -7636,10 +7636,14 @@ pub fn sub_order_tracking_steps(
 //   to it, cannot be deleted — the admin reassigns or empties
 //   it first. (Merging is the supported bulk alternative.)
 // - A free-text label links to a node only on an EXACT match
-//   ([`resolve_category_link`]) — the same rule the Wave 56
-//   backfill migration applies, so behaviour is identical
-//   whether a product was linked at migration time or at
-//   write time.
+//   ([`resolve_category_link`]). The Wave 56 backfill
+//   migration applied the same exact-match idea with two
+//   deliberate differences: it did not filter to active
+//   nodes, and it linked only on EXACTLY ONE candidate
+//   (an ambiguous label stayed unlinked instead of taking
+//   the first in display order) — so a migration-time link
+//   and a write-time link can differ for inactive or
+//   ambiguous nodes.
 
 /// The deepest a category may sit: 1 = top level, 2 = child,
 /// 3 = grandchild. The cap is a merchandising rule (phone
@@ -8081,8 +8085,10 @@ pub fn validate_category_merge(
 }
 
 /// THE text→taxonomy resolution rule, shared by product
-/// create/patch and mirrored by the Wave 56 backfill
-/// migration: a seller-typed label links to a node only on
+/// create/patch (the Wave 56 backfill migration applied
+/// the same exact-match idea with two differences — no
+/// active-only filter, and exactly-one-candidate or no
+/// link): a seller-typed label links to a node only on
 /// an EXACT match against an ACTIVE node, tried in this
 /// order —
 ///

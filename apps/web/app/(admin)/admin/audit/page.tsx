@@ -45,6 +45,12 @@ const ACTION_OPTIONS = [
   "flash_sale.update",
   "flash_sale.delete",
   "flash_sale.set_items",
+  "category.create",
+  "category.update",
+  "category.delete",
+  "category.reorder",
+  "category.merge",
+  "category.import",
   "user.set_admin",
   "user.unset_admin",
 ];

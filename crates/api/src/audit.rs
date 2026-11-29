@@ -57,12 +57,20 @@
 //!   their record.
 //! - `category.create` (detail `{slug}`), `category.update`
 //!   (detail `{changed_keys}` — key NAMES only, the settings
-//!   pattern), `category.delete` (detail `{slug}`),
-//!   `category.reorder` (detail `{count}`, no target),
-//!   `category.merge` (target = the deleted source, detail
-//!   `{target_slug, products_moved, children_moved}`),
-//!   `category.import` (detail `{created, updated}`, no
-//!   target) — target `category` (Wave 56).
+//!   pattern; since the admin categories remake also
+//!   `slug_from`/`slug_to` when the slug moved, and a
+//!   no-op patch writes no row at all), `category.delete`
+//!   (detail `{slug}`), `category.reorder` (detail
+//!   `{count}`, no target), `category.merge` (target = the
+//!   deleted source, detail `{source_slug, target_slug,
+//!   products_moved, children_moved}` — the source slug
+//!   joined the detail in the remake; the merge destroys
+//!   the source row, so the log is its only surviving
+//!   record), `category.import` (detail `{created,
+//!   updated, slugs}`, no target — one row per import, the
+//!   slug list naming every node it wrote) — target
+//!   `category` (Wave 56; details completed by the admin
+//!   categories remake).
 //! - `coupon.create` — target `coupon`, detail `{code,
 //!   store_id, discount_type, discount_value}` (admin
 //!   coupons remake; admin creates are platform coupons,
