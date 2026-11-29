@@ -7369,29 +7369,50 @@ export async function downloadBuyerExport(token: string): Promise<Blob> {
 }
 
 /**
- * Platform analytics (Wave 27, admin). GMV is goods − discount
- * + delivery over NON-cancelled sub-orders; commission is
- * goods − discount − seller payout over DELIVERED sub-orders
- * only; the window is the last `days` Asia/Dhaka days.
+ * Platform analytics (Wave 27, admin; remade as
+ * admin-remake surface 19). GMV is goods − discount
+ * + delivery over NON-cancelled sub-orders (the
+ * platform-canonical formula); commission is the stored
+ * `commission_poisha` snapshots summed over DELIVERED
+ * sub-orders (the Overview canon — the pre-remake
+ * recompute overstated it by gift-card redemptions);
+ * the window is the last `days` Asia/Dhaka days,
+ * closed at both ends. Payout figures are event flows
+ * (requests at creation; approvals/payments/rejections
+ * at their stage stamps). Coupon figures follow the
+ * Coupons surface's gross/cancelled/returned/net canon.
  */
 export interface AdminAnalyticsTotals {
   gmv_poisha: number;
   orders: number;
   sub_orders: number;
   commission_poisha: number;
+  /** Payment-side reductions on the GMV population:
+   * buyer payable = GMV − gift card − loyalty. */
+  gift_card_discount_poisha: number;
+  loyalty_discount_poisha: number;
   new_users: number;
   new_stores: number;
   payouts: {
     requested_count: number;
     requested_poisha: number;
+    approved_poisha: number;
     paid_poisha: number;
+    rejected_poisha: number;
   };
   charges_poisha: number;
+  promotion_charges_poisha: number;
+  subscription_charges_poisha: number;
   coupons: {
     redemptions: number;
     discount_poisha: number;
+    cancelled_redemptions: number;
+    cancelled_discount_poisha: number;
+    returned_discount_poisha: number;
+    net_discount_poisha: number;
   };
-  /** Wave 54 community totals: the follow graph + store collections. */
+  /** Wave 54 community totals: `new_follows` is windowed;
+   * the other three are current all-time stocks. */
   community: {
     total_follows: number;
     new_follows: number;
@@ -7400,11 +7421,14 @@ export interface AdminAnalyticsTotals {
   };
 }
 
-/** One top store of the window, by GMV (Wave 27). */
+/** One top store of the window, by GMV (Wave 27).
+ * `status` is the store's CURRENT status — a suspended
+ * store's historical sales stay in the chart, badged. */
 export interface TopStore {
   store_id: string;
   slug: string;
   name: string;
+  status: string;
   gmv_poisha: number;
   sub_orders: number;
 }
@@ -7418,7 +7442,11 @@ export interface AdminDailyRow {
 
 export interface AdminAnalytics {
   days: number;
+  /** Dhaka dates bounding the window (first / last day). */
+  window_start: string;
+  window_end: string;
   totals: AdminAnalyticsTotals;
+  status_breakdown: StatusCount[];
   top_stores: TopStore[];
   courier_breakdown: CourierCount[];
   daily: AdminDailyRow[];

@@ -1421,7 +1421,10 @@ never errored for asking outside the range). Day
 boundaries are **Asia/Dhaka calendar days**, computed by
 Postgres (`created_at AT TIME ZONE 'Asia/Dhaka'`): a sale
 at 11pm in Dhaka counts on that Dhaka day, not the next
-UTC day. Sub-orders (seller slices) are the unit of
+UTC day. The window is closed at both ends (remake):
+rows are bounded by the start of tomorrow's Dhaka day,
+so totals and the daily series always reconcile.
+Sub-orders (seller slices) are the unit of
 almost every metric, because fulfilment and money move
 per slice.
 
@@ -1438,23 +1441,28 @@ of ALL stores the caller owns, created in the window):
 | `daily[]` | One row per Dhaka day, ZERO-FILLED via `generate_series` (quiet days appear with zeros, so the series length is always the window length): non-cancelled sub-order count, their goods, the delivered slices' earnings |
 | `top_products[]` | Order items of non-cancelled sub-orders grouped by product: units = SUM(quantity), goods = SUM(line_total_poisha); top 10 by goods |
 | `status_breakdown[]` | Counts per status over ALL sub-orders in the window (cancelled included — the operations view) |
-| `courier_breakdown[]` | Shipments of the window's sub-orders per courier; manual bookings count under their counter name, not the `manual` marker |
+| `courier_breakdown[]` | Shipments of the window's NON-CANCELLED sub-orders per courier (remake: was all sub-orders); manual bookings count under their counter name, not the `manual` marker |
 
 **Metric definitions — admin** (platform-wide, same
-window):
+window; derivations corrected and completed by the
+admin analytics remake — see its note below the Wave 27
+section):
 
 | Metric | Definition |
 | --- | --- |
-| `totals.gmv_poisha` | SUM(goods − discount + delivery) over sub-orders NOT cancelled — what buyers committed to pay for goods and carriage |
-| `totals.orders` | Parent orders CREATED in the window (the orders table, any state) |
-| `totals.sub_orders` | ALL sub-orders created in the window, cancelled included (operations volume) |
-| `totals.commission_poisha` | SUM(goods − discount − seller_payout) over DELIVERED sub-orders — equals their stored `commission_poisha` snapshots |
-| `totals.new_users` / `new_stores` | User / store rows created in the window |
-| `totals.payouts` | `requested_count` + `requested_poisha`: payouts still in `requested` created in the window; `paid_poisha`: payouts in `paid` created in the window |
-| `totals.charges_poisha` | SUM of `seller_charges` (Wave 26 promotion purchases) created in the window |
-| `totals.coupons` | `redemptions`: coupon_redemptions rows created in the window; `discount_poisha`: their summed discount |
-| `top_stores[]` | Per store over non-cancelled sub-orders: GMV by the platform formula + the non-cancelled sub-order count; top 10 |
+| `totals.gmv_poisha` | SUM(goods − discount + delivery) over sub-orders NOT cancelled — the platform-canonical GMV (identical formula in the Overview and metrics): merchandise + carriage value of non-cancelled orders. GROSS of gift-card and loyalty reductions, which are published beside it as `totals.gift_card_discount_poisha` / `totals.loyalty_discount_poisha` over the same population; buyer payable = GMV − gift card − loyalty. Returned slices stay in (canon); their commission drops out and `status_breakdown[]` shows the returned share |
+| `totals.orders` | Parent orders CREATED in the window (the orders table, any state — a fully cancelled order counts here but in no daily bucket, so SUM(`daily[].orders`) ≤ this figure) |
+| `totals.sub_orders` | ALL sub-orders created in the window, cancelled included (operations volume; `top_stores[]` and the seller surface exclude cancelled) |
+| `totals.commission_poisha` | SUM of the stored `commission_poisha` snapshots over DELIVERED sub-orders — the Overview canon. (The pre-remake recompute, goods − discount − seller payout, overstated this by the gift-card redemption on every delivered gift-card slice, because the payout snapshot nets the redemption out since Wave 60) |
+| `totals.new_users` / `new_stores` | User / store rows created in the window — GROSS registrations (a store suspended later in the window still counts) |
+| `totals.payouts` | EVENT FLOWS: `requested_count` + `requested_poisha` = requests CREATED in the window (any current state); `approved_poisha` / `paid_poisha` / `rejected_poisha` = amounts whose stage stamp (`approved_at` / `paid_at` / `rejected_at`, migration 0072) falls in the window |
+| `totals.charges_poisha` | SUM of `seller_charges` created in the window — ALL kinds, split as `promotion_charges_poisha` (Wave 26) + `subscription_charges_poisha` (Wave 36, incl. renewals). Deductions from sellers' earnings balances, never refunded, so gross = net |
+| `totals.coupons` | The Coupons surface's usage canon, windowed on redemption creation: `redemptions` + `discount_poisha` GROSS (written at checkout, never reversed); `cancelled_redemptions` + `cancelled_discount_poisha` = the share on currently-cancelled parent orders; `returned_discount_poisha` = the allocated share on currently-returned sub-orders; `net_discount_poisha` = gross − cancelled − returned |
+| `totals.community` | Wave 54: `new_follows` windowed; `total_follows` / `muted_follows` (notices off) / `store_collections` are CURRENT ALL-TIME STOCKS (rows present now — an unfollow deletes its row) and do not move with the window |
+| `status_breakdown[]` | Counts per current status over ALL sub-orders created in the window (cancelled included — the operations view) |
+| `top_stores[]` | Per store over non-cancelled sub-orders: GMV by the platform formula + the non-cancelled sub-order count + the store's CURRENT `status` (a suspended store's historical sales stay, badged); top 10 by GMV |
 | `daily[]` | Per Dhaka day, zero-filled: `orders` = DISTINCT parent orders among that day's non-cancelled sub-orders; `gmv_poisha` by the GMV formula |
+| `window_start` / `window_end` | The Dhaka dates bounding the window (the daily series' first / last days) |
 
 **The CSV:** header `date,orders,goods_poisha,earnings_poisha`,
 then one line per day of the seller series, built by the
@@ -1479,6 +1487,122 @@ when the window is re-read). At very large volumes the
 per-request aggregates would move to rollup tables
 behind these same definitions; the 90-day cap keeps a
 single request bounded until then.
+
+**Admin analytics remake (admin-remake surface 19):**
+the admin side of this surface was re-derived against
+the platform canon after a 15-agent analysis. What the
+analysis found, and what changed:
+
+- **Commission was arithmetically wrong (the headline).**
+  It was recomputed as goods − discount − seller payout
+  over delivered sub-orders, on the documented claim that
+  this "equals the stored `commission_poisha` snapshot".
+  That identity died in Wave 60: the payout snapshot also
+  nets out the gift-card redemption, so the recompute
+  returned commission + gift-card value — e.g. goods
+  200,000, store-coupon discount 20,000, gift card 50,000
+  → snapshot commission 10,400, old analytics figure
+  60,400 (a 50,000 overstatement, exactly the redemption;
+  with an oversized card the phantom commission could
+  reach the full redemption while true commission was 0).
+  Analytics now sums the stored snapshots, exactly the
+  Overview's `commission_earned_poisha` rule, windowed.
+  No other surface used the recompute.
+- **The payouts block was neither stock nor flow and
+  rewrote history.** It filtered a created-in-window
+  cohort by CURRENT status: a decided request vanished
+  from `requested_*`, approved-but-unpaid money (the
+  canonically committed `paid_out` population) appeared
+  nowhere, rejections were unmeasurable, and a request
+  filed last window and paid in this one was counted in
+  neither window's `paid_poisha` — while re-reading the
+  same window a day later restated it. The block is now
+  event flows on the migration-0072 stage stamps
+  (`approved_at` / `paid_at` / `rejected_at`), with
+  requests counted at creation regardless of outcome.
+  Documented caveat: 0072 backfilled the stamps from
+  `processed_at` / the audit log; any pre-W28 row left
+  unstamped falls out of the stage windows (its creation
+  still counts in `requested_*`).
+- **The window was open at the top.** Every totals query
+  was `created_at >= start` with no upper bound, while
+  the daily series end at today — a future-dated row
+  (import, backfill, clock skew) inflated totals but
+  appeared in no daily bucket, so the two presentations
+  could silently disagree. All queries now bound
+  `start <= created_at < start of tomorrow (Asia/Dhaka)`,
+  and the response carries `window_start` / `window_end`
+  Dhaka dates so the page states the exact period (the
+  last day is today, partial). Attribution stays the
+  module's one convention — creation cohort, status read
+  as of now — and is now stated as such in the API docs
+  and on the page, instead of the figures posing as
+  closed-period activity.
+- **Labels that promised what the SQL didn't deliver:**
+  `charges_poisha` was documented and labelled "Wave 26
+  promotion purchases" but has summed subscription
+  charges too since Wave 36 (now split by kind);
+  the coupons block counted redemptions on cancelled and
+  returned orders with no qualifier (now the Coupons
+  surface's gross/cancelled/returned/net canon,
+  windowed); the community block sat inside the windowed
+  totals with three of its four figures all-time (now
+  defined as current stocks, labelled on the page);
+  `top_stores` could crown a currently-suspended store
+  with no marker (its current `status` now rides along
+  and is badged — historical sales stay, finance history
+  is not rewritten); the courier breakdown counted
+  shipments of cancelled sub-orders (now the
+  non-cancelled population, like every other figure;
+  its window keys on the sub-order's creation, which
+  the page now says, and which keeps it a different
+  count from the Shipments surface's all-time rollup).
+  GMV itself was already the canonical formula; its
+  gloss ("what buyers committed to pay") was not — the
+  gift-card and loyalty reductions are now published as
+  bridge figures so the payable closes on the page.
+  The two "orders" numbers keep their (documented)
+  definitions — totals counts every parent created,
+  daily counts parents with at least one non-cancelled
+  slice — and the page now labels them as different
+  figures instead of letting them pose as one.
+- **The page was rebuilt** to the remake standard:
+  exact Dhaka window stated, per-figure bilingual
+  definitions for every number (the pre-remake page
+  defined two), a daily data table under the bars (the
+  values were hover-only), skeleton / error-with-retry
+  (the old error state was a dead end — it never cleared,
+  even after a successful refetch), counts formatted,
+  top stores linked to their admin detail.
+- **Deliberately NOT implemented:** an admin analytics
+  CSV export (deferred as a named gap, consistently with
+  every other admin surface: the seller CSV exists
+  because a seller reconciles their own money externally;
+  the admin daily series computes only orders + GMV, so
+  a faithful export first needs the shared daily
+  extraction and an explicit decision on whether a
+  platform financial export is audited — an export-policy
+  question to decide once, not by accretion here); a
+  per-store `store_id` slice on admin analytics
+  (per-store drill-down already lives on the admin store
+  detail; scoping only some blocks would fork the
+  definitions — flagged, not built); any change to the
+  seller side (its figures verified against settled law
+  and left alone — catalogued seller-side observations:
+  `return_rate_bps` counts courier RTO in `returned`
+  exactly as buyer returns, the CSV `orders` column
+  counts sub-orders, and `top_products` shows the
+  product's current title rather than the order's
+  `title_snapshot`); any change to the search-analytics
+  window (a separate surface with its own rolling-window
+  rule and its own pins — the two modules' divergent
+  window functions are flagged for that surface, not
+  unified here).
+- **Audit:** analytics is read-only — there is no
+  mutation to audit, so no `analytics.*` audit family is
+  created and none is registered in the audit table or
+  the audit page filters; the sixteen families stand.
+  No migration was needed (0084 stays free).
 
 Wave 28 (security hardening + the admin audit log):
 

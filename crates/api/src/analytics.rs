@@ -1,9 +1,11 @@
-//! Analytics for sellers and for the platform (Wave 27).
+//! Analytics for sellers and for the platform (Wave 27;
+//! admin side remade as admin-remake surface 19).
 //!
 //! Every number on this surface is computed per request from
 //! the ledger tables (orders, sub_orders, order_items,
-//! payouts, seller_charges, coupon_redemptions) by single
-//! GROUP BY aggregates — no rollups, no cached counters, no
+//! payouts, seller_charges, coupon_redemptions, users,
+//! stores, shipments, store_follows, store_collections) by
+//! SQL aggregates — no rollups, no cached counters, no
 //! loading rows into Rust to sum. That is exact today and is
 //! the documented scaling limit: at very large volumes the
 //! daily series would move to rollup tables, behind these
@@ -15,10 +17,29 @@
 //! calendar days — Bangladesh's own timezone — computed by
 //! Postgres (`created_at AT TIME ZONE 'Asia/Dhaka'`), so a
 //! sale at 11pm in Dhaka counts on that Dhaka day, not the
-//! next UTC day. Sub-orders are the unit of almost every
-//! metric, because fulfilment and money move per seller
-//! slice; parent orders are counted only where the metric
-//! says so.
+//! next UTC day. The window is CLOSED at both ends
+//! (`WINDOW_START` <= t < `WINDOW_END`, the end being the
+//! start of tomorrow's Dhaka day): a future-dated row can
+//! never inflate the totals while missing the daily series,
+//! so the totals and the series always reconcile. The final
+//! day is today, still in progress — figures for it are
+//! partial by construction.
+//!
+//! Attribution convention (the remake states it plainly
+//! because the pre-remake docs implied otherwise): every
+//! windowed figure is a CREATION cohort — rows are picked by
+//! their creation time — while status filters read the
+//! status as of the query instant. A past window's
+//! delivered/returned mix can therefore restate when a
+//! status moves (an in-window slice delivered next month
+//! joins that window's delivered population when it lands);
+//! the money SNAPSHOTS themselves never change. The one
+//! exception is the admin payouts block, whose stage figures
+//! are true event flows keyed on the stage stamps
+//! (`approved_at` / `paid_at` / `rejected_at`) and never
+//! restate. Sub-orders are the unit of almost every metric,
+//! because fulfilment and money move per seller slice;
+//! parent orders are counted only where the metric says so.
 //!
 //! Seller metric definitions (scope: the sub-orders of ALL
 //! stores the caller owns, in the window):
@@ -49,41 +70,123 @@
 //!   sub-orders in the window (cancelled included — this is
 //!   the operations view, not the money view).
 //! - `courier_breakdown`: shipments of the window's
-//!   sub-orders, counted per courier; manual bookings count
-//!   under their counter name (`manual_courier_name`) rather
-//!   than the shared `manual` marker.
+//!   NON-CANCELLED sub-orders, counted per courier; manual
+//!   bookings count under their counter name
+//!   (`manual_courier_name`) rather than the shared
+//!   `manual` marker. (The window keys on the SUB-ORDER's
+//!   creation, not the booking's: a parcel booked today for
+//!   a pre-window order is not counted, and the Shipments
+//!   surface's all-time per-courier rollup is a different,
+//!   deliberately separate count.)
 //!
 //! Admin metric definitions (platform-wide, same window):
 //! - `totals.gmv_poisha`: SUM(goods − discount + delivery)
-//!   over sub-orders NOT cancelled — what buyers actually
-//!   committed to pay for goods and carriage.
+//!   over sub-orders NOT cancelled — the platform-canonical
+//!   GMV (the identical formula in the Overview and in
+//!   metrics' today/yesterday figures): the merchandise +
+//!   carriage value of the window's non-cancelled orders.
+//!   It is GROSS of the two payment-side reductions, which
+//!   are published beside it as bridge figures so the
+//!   buyer's payable can be closed on the page:
+//!   `totals.gift_card_discount_poisha` (redemptions on the
+//!   same population — seller-funded value the buyer did
+//!   not pay in cash) and `totals.loyalty_discount_poisha`
+//!   (points redeemed on the same population —
+//!   platform-funded). Buyer payable over the population =
+//!   GMV − gift card − loyalty. Returned slices stay IN
+//!   GMV (canon: the Overview does the same) even though
+//!   their commission drops out below and the buyer was
+//!   refunded goods − discount; refunds themselves live on
+//!   the Returns surface, and `status_breakdown` shows how
+//!   much of the window's volume came back.
 //! - `totals.orders`: parent orders CREATED in the window
-//!   (the orders table itself, any state).
+//!   (the orders table itself, any state — a fully
+//!   cancelled order counts here but in no daily bucket,
+//!   so SUM(daily.orders) <= totals.orders, the difference
+//!   being exactly the fully-cancelled orders).
 //! - `totals.sub_orders`: ALL sub-orders created in the
 //!   window, cancelled included (the operations volume;
-//!   the money populations above say when they exclude).
-//! - `totals.commission_poisha`: SUM(goods − discount −
-//!   seller_payout) over DELIVERED sub-orders — the
-//!   commission the platform has actually earned; for a
-//!   delivered slice this equals its stored
-//!   `commission_poisha` snapshot.
+//!   the money populations above say when they exclude —
+//!   `top_stores` and the seller surface exclude them).
+//! - `totals.commission_poisha`: SUM of the STORED
+//!   `commission_poisha` snapshots over DELIVERED
+//!   sub-orders — the Overview canon exactly. The pre-remake
+//!   recompute (goods − discount − seller_payout) is NOT
+//!   used: since Wave 60 the payout snapshot also nets out
+//!   the gift-card redemption, so the recompute returned
+//!   commission + gift-card value and overstated earned
+//!   commission by SUM(gift_card_discount_poisha) over the
+//!   delivered population.
 //! - `totals.new_users` / `new_stores`: rows created in
-//!   the window.
-//! - `totals.payouts`: `requested_count` and
-//!   `requested_poisha` over payouts still in `requested`
-//!   that were created in the window; `paid_poisha` over
-//!   payouts in `paid` created in the window.
+//!   the window — GROSS registrations (a store suspended
+//!   later in the window still counts; users have no
+//!   deletion path at all). The same convention as
+//!   metrics' growth_today.
+//! - `totals.payouts`: EVENT FLOWS, not a created-cohort
+//!   snapshot (the pre-remake block filtered a created
+//!   cohort by CURRENT status, so decided requests
+//!   vanished from `requested_*`, approved-but-unpaid money
+//!   appeared nowhere, and a request filed last window and
+//!   paid in this one was invisible in both).
+//!   `requested_count` / `requested_poisha` = requests
+//!   CREATED in the window, whatever their current state;
+//!   `approved_poisha` / `paid_poisha` / `rejected_poisha`
+//!   = amounts whose stage stamp (`approved_at` /
+//!   `paid_at` / `rejected_at`, written by the one payout
+//!   transition path) falls in the window. Caveat: the
+//!   stamps exist since migration 0072, which backfilled
+//!   them from `processed_at` / the audit log; any pre-W28
+//!   row the backfill left unstamped falls out of the
+//!   stage windows (its creation still counts).
 //! - `totals.charges_poisha`: SUM of `seller_charges`
-//!   (Wave 26 promotion purchases) created in the window.
-//! - `totals.coupons`: `redemptions` = coupon_redemptions
-//!   rows created in the window; `discount_poisha` = their
-//!   summed discount.
+//!   created in the window — ALL kinds: Wave 26 promotion
+//!   purchases AND Wave 36 subscription purchases and
+//!   renewals, split out as `promotion_charges_poisha` /
+//!   `subscription_charges_poisha`. Charges are deductions
+//!   from sellers' earnings balances, never refunded by
+//!   policy, so gross = net.
+//! - `totals.coupons`: the Coupons surface's usage canon,
+//!   windowed on the redemption's creation:
+//!   `redemptions` / `discount_poisha` are GROSS (a
+//!   redemption row is written at checkout and never
+//!   reversed, even when its order is later cancelled);
+//!   `cancelled_redemptions` / `cancelled_discount_poisha`
+//!   are the share whose parent order is currently
+//!   cancelled (order axis); `returned_discount_poisha` is
+//!   the allocated share sitting on currently-returned
+//!   sub-orders (sub-order axis — kept as a separate query,
+//!   exactly as on the Coupons surface, so the join cannot
+//!   fan out); `net_discount_poisha` = gross − cancelled −
+//!   returned. Known shared limit (the Coupons surface has
+//!   it too): the discount share of ONE seller-cancelled
+//!   slice inside an otherwise-live split order is in
+//!   neither subtraction, so the net is an upper bound by
+//!   that share.
+//! - `totals.community`: the Wave 54 community figures.
+//!   `new_follows` is windowed like the rest of the block;
+//!   `total_follows`, `muted_follows` and
+//!   `store_collections` are CURRENT ALL-TIME STOCKS (rows
+//!   present now — an unfollow deletes its row, so these
+//!   are the graph's present size, not a cumulative count)
+//!   and deliberately do not move with the window.
+//! - `status_breakdown`: counts per CURRENT status over
+//!   ALL sub-orders created in the window (cancelled
+//!   included — the operations view, as on the seller
+//!   side).
 //! - `top_stores`: per store over non-cancelled
 //!   sub-orders: GMV by the same formula as the platform
-//!   GMV, plus the non-cancelled sub-order count; top 10.
+//!   GMV, plus the non-cancelled sub-order count; top 10
+//!   by GMV. The store's CURRENT status rides along — a
+//!   suspended store keeps its historical sales here
+//!   (finance history is not rewritten) and is badged, not
+//!   hidden.
 //! - `daily`: per Dhaka day, zero-filled: `orders` =
 //!   DISTINCT parent orders among that day's non-cancelled
 //!   sub-orders, `gmv_poisha` by the GMV formula.
+//! - `window_start` / `window_end`: the Dhaka dates of the
+//!   first and last day of the window (the daily series'
+//!   own bounds), so a client can state the exact period
+//!   instead of only a day count.
 //!
 //! The CSV export carries the seller daily series through
 //! the domain CSV builder. Its `orders` column counts
@@ -114,6 +217,18 @@ use crate::{ApiError, AppState};
 /// every query in this module.
 const WINDOW_START: &str =
     "(((now() AT TIME ZONE 'Asia/Dhaka')::date - (($1 - 1)::int))::timestamp \
+      AT TIME ZONE 'Asia/Dhaka')";
+
+/// The window end instant, as a SQL fragment: the start
+/// (Asia/Dhaka) of TOMORROW's Dhaka day. Every non-daily
+/// query bounds its rows `>= WINDOW_START AND <
+/// WINDOW_END` (remake): the daily series are bounded by
+/// their `generate_series` range by construction, and
+/// without the same upper bound here a future-dated row
+/// would inflate the totals while appearing in no daily
+/// bucket.
+const WINDOW_END: &str =
+    "(((now() AT TIME ZONE 'Asia/Dhaka')::date + 1)::timestamp \
       AT TIME ZONE 'Asia/Dhaka')";
 
 /// Format a Dhaka date for the wire: `YYYY-MM-DD`.
@@ -187,21 +302,32 @@ pub struct SellerAnalytics {
 // Public shapes — admin
 // ---------------------------------------------------------------------------
 
-/// The admin payouts block: still-requested payouts created
-/// in the window, and the paid total created in the window.
+/// The admin payouts block: EVENT FLOWS over the window
+/// (remake — definitions in the module doc). Requests are
+/// counted at creation; approvals, payments and rejections
+/// at their stage stamps.
 #[derive(Debug, Serialize)]
 pub struct AdminPayoutTotals {
     pub requested_count: i64,
     pub requested_poisha: i64,
+    pub approved_poisha: i64,
     pub paid_poisha: i64,
+    pub rejected_poisha: i64,
 }
 
-/// The admin coupons block: redemptions in the window and
-/// the discount they gave.
+/// The admin coupons block: the Coupons surface's usage
+/// canon, windowed (remake — definitions in the module
+/// doc). `redemptions` / `discount_poisha` are the gross
+/// figures; the net is what survived cancellation and
+/// returns.
 #[derive(Debug, Serialize)]
 pub struct AdminCouponTotals {
     pub redemptions: i64,
     pub discount_poisha: i64,
+    pub cancelled_redemptions: i64,
+    pub cancelled_discount_poisha: i64,
+    pub returned_discount_poisha: i64,
+    pub net_discount_poisha: i64,
 }
 
 /// The platform totals block; definitions in the module
@@ -214,19 +340,33 @@ pub struct AdminAnalyticsTotals {
     pub commission_poisha: i64,
     pub new_users: i64,
     pub new_stores: i64,
+    /// The payment-side reductions on the GMV population
+    /// (bridge figures — the buyer's payable over the
+    /// population is GMV minus these two).
+    pub gift_card_discount_poisha: i64,
+    pub loyalty_discount_poisha: i64,
     pub payouts: AdminPayoutTotals,
     pub charges_poisha: i64,
+    /// The `seller_charges` split by kind (their sum is
+    /// `charges_poisha`).
+    pub promotion_charges_poisha: i64,
+    pub subscription_charges_poisha: i64,
     pub coupons: AdminCouponTotals,
-    /// Wave 54's community surfaces, counted in the same
-    /// window style as the rest of the block.
+    /// Wave 54's community surfaces. NOT counted in the
+    /// same window style as the rest of the block: only
+    /// `new_follows` is windowed; the other three are
+    /// current all-time stocks (see the module doc).
     pub community: AdminCommunityTotals,
 }
 
 /// The Wave 54 community totals (admin analytics):
-/// follows are counted all-time AND in the window (the
-/// graph's size vs its growth), muted follows are the
-/// all-time count of follows with notices off, and
-/// store collections are the all-time shelf count.
+/// `new_follows` is counted in the window; the rest are
+/// CURRENT all-time stocks — follows are counted as rows
+/// present now (an unfollow deletes its row) AND in the
+/// window (the graph's present size vs its growth), muted
+/// follows are the present count of follows with notices
+/// off, and store collections are the present shelf
+/// count.
 #[derive(Debug, Serialize)]
 pub struct AdminCommunityTotals {
     pub total_follows: i64,
@@ -235,12 +375,16 @@ pub struct AdminCommunityTotals {
     pub store_collections: i64,
 }
 
-/// One top store of the window, by GMV.
+/// One top store of the window, by GMV. `status` is the
+/// store's CURRENT status (`active` / `suspended`): a
+/// suspended store's historical sales stay in the chart
+/// and are badged, never silently dropped (remake).
 #[derive(Debug, Serialize, FromRow)]
 pub struct TopStore {
     pub store_id: Uuid,
     pub slug: String,
     pub name: String,
+    pub status: String,
     pub gmv_poisha: i64,
     pub sub_orders: i64,
 }
@@ -254,11 +398,16 @@ pub struct AdminDailyRow {
 }
 
 /// Everything the admin analytics page needs in one
-/// response.
+/// response. `window_start` / `window_end` are the Dhaka
+/// dates bounding the window (the daily series' first and
+/// last days), so clients state the exact period.
 #[derive(Debug, Serialize)]
 pub struct AdminAnalytics {
     pub days: i64,
+    pub window_start: String,
+    pub window_end: String,
     pub totals: AdminAnalyticsTotals,
+    pub status_breakdown: Vec<StatusCount>,
     pub top_stores: Vec<TopStore>,
     pub courier_breakdown: Vec<CourierCount>,
     pub daily: Vec<AdminDailyRow>,
@@ -318,10 +467,14 @@ async fn seller_daily(
         .collect())
 }
 
-/// Shipments per courier over the window's sub-orders.
-/// `store_ids` scopes to one seller's store set; `None`
-/// is the platform-wide admin view. Manual bookings count
-/// under their counter name.
+/// Shipments per courier over the window's NON-CANCELLED
+/// sub-orders (remake: a cancelled slice's shipment — a
+/// raced or legacy row, since booking requires a confirmed
+/// slice and cancellation only runs from placed/confirmed
+/// — is not fulfilment activity; returned slices' trips
+/// DID happen and stay counted). `store_ids` scopes to one
+/// seller's store set; `None` is the platform-wide admin
+/// view. Manual bookings count under their counter name.
 async fn courier_breakdown(
     pool: &PgPool,
     store_ids: Option<&[Uuid]>,
@@ -333,6 +486,8 @@ async fn courier_breakdown(
            FROM shipments sh \
            JOIN sub_orders so ON so.id = sh.sub_order_id \
           WHERE so.created_at >= {WINDOW_START} \
+            AND so.created_at < {WINDOW_END} \
+            AND so.status <> 'cancelled' \
             AND ($2::uuid[] IS NULL \
                  OR so.store_id = ANY($2)) \
           GROUP BY 1 \
@@ -386,7 +541,8 @@ pub async fn seller_analytics_scoped(
                 COUNT(*) FILTER (WHERE so.status = 'returned') AS returned, \
                 COUNT(*) FILTER (WHERE so.status = 'cancelled') AS cancelled \
            FROM sub_orders so \
-          WHERE so.store_id = ANY($2) AND so.created_at >= {WINDOW_START}"
+          WHERE so.store_id = ANY($2) AND so.created_at >= {WINDOW_START} \
+            AND so.created_at < {WINDOW_END}"
     ))
     .bind(days)
     .bind(store_ids)
@@ -413,6 +569,7 @@ pub async fn seller_analytics_scoped(
           WHERE so.status <> 'cancelled' \
             AND so.store_id = ANY($2) \
             AND so.created_at >= {WINDOW_START} \
+            AND so.created_at < {WINDOW_END} \
           GROUP BY oi.product_id, p.title \
           ORDER BY goods_poisha DESC, oi.product_id \
           LIMIT 10"
@@ -428,6 +585,7 @@ pub async fn seller_analytics_scoped(
            FROM sub_orders so \
           WHERE so.store_id = ANY($2) \
             AND so.created_at >= {WINDOW_START} \
+            AND so.created_at < {WINDOW_END} \
           GROUP BY so.status \
           ORDER BY so.status"
     ))
@@ -499,14 +657,18 @@ pub async fn admin_analytics(pool: &PgPool, days: i64) -> Result<AdminAnalytics,
         orders: i64,
         sub_orders: i64,
         commission_poisha: i64,
+        gift_card_discount_poisha: i64,
+        loyalty_discount_poisha: i64,
         new_users: i64,
         new_stores: i64,
         payouts_requested_count: i64,
         payouts_requested_poisha: i64,
+        payouts_approved_poisha: i64,
         payouts_paid_poisha: i64,
+        payouts_rejected_poisha: i64,
         charges_poisha: i64,
-        coupon_redemptions: i64,
-        coupon_discount_poisha: i64,
+        promotion_charges_poisha: i64,
+        subscription_charges_poisha: i64,
         total_follows: i64,
         new_follows: i64,
         muted_follows: i64,
@@ -518,43 +680,69 @@ pub async fn admin_analytics(pool: &PgPool, days: i64) -> Result<AdminAnalytics,
            (SELECT COALESCE(SUM(goods_subtotal_poisha - discount_poisha \
                                 + delivery_charge_poisha), 0)::bigint \
               FROM sub_orders \
-             WHERE status <> 'cancelled' AND created_at >= {WINDOW_START}) \
+             WHERE status <> 'cancelled' AND created_at >= {WINDOW_START} \
+               AND created_at < {WINDOW_END}) \
              AS gmv_poisha, \
-           (SELECT COUNT(*) FROM orders WHERE created_at >= {WINDOW_START}) \
+           (SELECT COUNT(*) FROM orders \
+             WHERE created_at >= {WINDOW_START} AND created_at < {WINDOW_END}) \
              AS orders, \
-           (SELECT COUNT(*) FROM sub_orders WHERE created_at >= {WINDOW_START}) \
+           (SELECT COUNT(*) FROM sub_orders \
+             WHERE created_at >= {WINDOW_START} AND created_at < {WINDOW_END}) \
              AS sub_orders, \
-           (SELECT COALESCE(SUM(goods_subtotal_poisha - discount_poisha \
-                                - seller_payout_poisha), 0)::bigint \
+           (SELECT COALESCE(SUM(commission_poisha), 0)::bigint \
               FROM sub_orders \
-             WHERE status = 'delivered' AND created_at >= {WINDOW_START}) \
+             WHERE status = 'delivered' AND created_at >= {WINDOW_START} \
+               AND created_at < {WINDOW_END}) \
              AS commission_poisha, \
-           (SELECT COUNT(*) FROM users WHERE created_at >= {WINDOW_START}) \
+           (SELECT COALESCE(SUM(gift_card_discount_poisha), 0)::bigint \
+              FROM sub_orders \
+             WHERE status <> 'cancelled' AND created_at >= {WINDOW_START} \
+               AND created_at < {WINDOW_END}) \
+             AS gift_card_discount_poisha, \
+           (SELECT COALESCE(SUM(loyalty_discount_poisha), 0)::bigint \
+              FROM sub_orders \
+             WHERE status <> 'cancelled' AND created_at >= {WINDOW_START} \
+               AND created_at < {WINDOW_END}) \
+             AS loyalty_discount_poisha, \
+           (SELECT COUNT(*) FROM users \
+             WHERE created_at >= {WINDOW_START} AND created_at < {WINDOW_END}) \
              AS new_users, \
-           (SELECT COUNT(*) FROM stores WHERE created_at >= {WINDOW_START}) \
+           (SELECT COUNT(*) FROM stores \
+             WHERE created_at >= {WINDOW_START} AND created_at < {WINDOW_END}) \
              AS new_stores, \
            (SELECT COUNT(*) FROM payouts \
-             WHERE status = 'requested' AND created_at >= {WINDOW_START}) \
+             WHERE created_at >= {WINDOW_START} AND created_at < {WINDOW_END}) \
              AS payouts_requested_count, \
            (SELECT COALESCE(SUM(amount_poisha), 0)::bigint FROM payouts \
-             WHERE status = 'requested' AND created_at >= {WINDOW_START}) \
+             WHERE created_at >= {WINDOW_START} AND created_at < {WINDOW_END}) \
              AS payouts_requested_poisha, \
            (SELECT COALESCE(SUM(amount_poisha), 0)::bigint FROM payouts \
-             WHERE status = 'paid' AND created_at >= {WINDOW_START}) \
+             WHERE approved_at >= {WINDOW_START} AND approved_at < {WINDOW_END}) \
+             AS payouts_approved_poisha, \
+           (SELECT COALESCE(SUM(amount_poisha), 0)::bigint FROM payouts \
+             WHERE paid_at >= {WINDOW_START} AND paid_at < {WINDOW_END}) \
              AS payouts_paid_poisha, \
+           (SELECT COALESCE(SUM(amount_poisha), 0)::bigint FROM payouts \
+             WHERE rejected_at >= {WINDOW_START} AND rejected_at < {WINDOW_END}) \
+             AS payouts_rejected_poisha, \
            (SELECT COALESCE(SUM(amount_poisha), 0)::bigint \
-              FROM seller_charges WHERE created_at >= {WINDOW_START}) \
+              FROM seller_charges \
+             WHERE created_at >= {WINDOW_START} AND created_at < {WINDOW_END}) \
              AS charges_poisha, \
-           (SELECT COUNT(*) FROM coupon_redemptions \
-             WHERE created_at >= {WINDOW_START}) \
-             AS coupon_redemptions, \
-           (SELECT COALESCE(SUM(discount_poisha), 0)::bigint \
-              FROM coupon_redemptions WHERE created_at >= {WINDOW_START}) \
-             AS coupon_discount_poisha, \
+           (SELECT COALESCE(SUM(amount_poisha), 0)::bigint \
+              FROM seller_charges \
+             WHERE kind = 'promotion' \
+               AND created_at >= {WINDOW_START} AND created_at < {WINDOW_END}) \
+             AS promotion_charges_poisha, \
+           (SELECT COALESCE(SUM(amount_poisha), 0)::bigint \
+              FROM seller_charges \
+             WHERE kind = 'subscription' \
+               AND created_at >= {WINDOW_START} AND created_at < {WINDOW_END}) \
+             AS subscription_charges_poisha, \
            (SELECT COUNT(*) FROM store_follows) \
              AS total_follows, \
            (SELECT COUNT(*) FROM store_follows \
-             WHERE created_at >= {WINDOW_START}) \
+             WHERE created_at >= {WINDOW_START} AND created_at < {WINDOW_END}) \
              AS new_follows, \
            (SELECT COUNT(*) FROM store_follows \
              WHERE NOT notify_new_products) \
@@ -567,15 +755,78 @@ pub async fn admin_analytics(pool: &PgPool, days: i64) -> Result<AdminAnalytics,
     .await
     .map_err(|e| ApiError::internal("admin analytics totals", e))?;
 
+    // The coupons block: the Coupons surface's usage canon,
+    // windowed on the redemption's creation. Query A is the
+    // redemption/order axis (coupon_redemptions is one row
+    // per order, so the join cannot fan out); Query B is
+    // the returned share on the sub-order axis, kept
+    // separate exactly as there — joining sub_orders into
+    // Query A would multiply each redemption's discount
+    // once per sub-order.
+    #[derive(FromRow)]
+    struct CouponUsageRow {
+        gross_redemptions: i64,
+        gross_discount_poisha: i64,
+        cancelled_redemptions: i64,
+        cancelled_discount_poisha: i64,
+    }
+
+    let coupon_usage: CouponUsageRow = sqlx::query_as(&format!(
+        "SELECT COUNT(*)::bigint AS gross_redemptions, \
+                COALESCE(SUM(cr.discount_poisha), 0)::bigint \
+                    AS gross_discount_poisha, \
+                (COUNT(*) FILTER (WHERE o.status = 'cancelled'))::bigint \
+                    AS cancelled_redemptions, \
+                COALESCE(SUM(cr.discount_poisha) \
+                    FILTER (WHERE o.status = 'cancelled'), 0)::bigint \
+                    AS cancelled_discount_poisha \
+           FROM coupon_redemptions cr \
+           JOIN orders o ON o.id = cr.order_id \
+          WHERE cr.created_at >= {WINDOW_START} \
+            AND cr.created_at < {WINDOW_END}"
+    ))
+    .bind(days)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("admin analytics coupon usage", e))?;
+
+    let returned_discount_poisha: i64 = sqlx::query_scalar(&format!(
+        "SELECT COALESCE(SUM(so.discount_poisha), 0)::bigint \
+           FROM sub_orders so \
+           JOIN coupon_redemptions cr ON cr.order_id = so.order_id \
+          WHERE so.status = 'returned' \
+            AND cr.created_at >= {WINDOW_START} \
+            AND cr.created_at < {WINDOW_END}"
+    ))
+    .bind(days)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| ApiError::internal("admin analytics coupon returned share", e))?;
+
+    let status_breakdown: Vec<StatusCount> = sqlx::query_as(&format!(
+        "SELECT so.status AS status, COUNT(*) AS count \
+           FROM sub_orders so \
+          WHERE so.created_at >= {WINDOW_START} \
+            AND so.created_at < {WINDOW_END} \
+          GROUP BY so.status \
+          ORDER BY so.status"
+    ))
+    .bind(days)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("admin analytics status breakdown", e))?;
+
     let top_stores: Vec<TopStore> = sqlx::query_as(&format!(
         "SELECT so.store_id AS store_id, s.slug AS slug, s.name AS name, \
+                s.status AS status, \
                 COALESCE(SUM(so.goods_subtotal_poisha - so.discount_poisha \
                              + so.delivery_charge_poisha), 0)::bigint AS gmv_poisha, \
                 COUNT(*) AS sub_orders \
            FROM sub_orders so \
            JOIN stores s ON s.id = so.store_id \
           WHERE so.status <> 'cancelled' AND so.created_at >= {WINDOW_START} \
-          GROUP BY so.store_id, s.slug, s.name \
+            AND so.created_at < {WINDOW_END} \
+          GROUP BY so.store_id, s.slug, s.name, s.status \
           ORDER BY gmv_poisha DESC, s.slug \
           LIMIT 10"
     ))
@@ -613,24 +864,58 @@ pub async fn admin_analytics(pool: &PgPool, days: i64) -> Result<AdminAnalytics,
 
     let courier_breakdown = courier_breakdown(pool, None, days).await?;
 
+    // The window's Dhaka dates are the daily series' own
+    // bounds (the series is zero-filled, so it always has
+    // exactly `days` rows).
+    let daily: Vec<AdminDailyRow> = daily_rows
+        .into_iter()
+        .map(|row| AdminDailyRow {
+            date: date_string(row.day),
+            orders: row.orders,
+            gmv_poisha: row.gmv_poisha,
+        })
+        .collect();
+    let window_start = daily
+        .first()
+        .map(|row| row.date.clone())
+        .unwrap_or_default();
+    let window_end = daily
+        .last()
+        .map(|row| row.date.clone())
+        .unwrap_or_default();
+
     Ok(AdminAnalytics {
         days,
+        window_start,
+        window_end,
         totals: AdminAnalyticsTotals {
             gmv_poisha: totals.gmv_poisha,
             orders: totals.orders,
             sub_orders: totals.sub_orders,
             commission_poisha: totals.commission_poisha,
+            gift_card_discount_poisha: totals.gift_card_discount_poisha,
+            loyalty_discount_poisha: totals.loyalty_discount_poisha,
             new_users: totals.new_users,
             new_stores: totals.new_stores,
             payouts: AdminPayoutTotals {
                 requested_count: totals.payouts_requested_count,
                 requested_poisha: totals.payouts_requested_poisha,
+                approved_poisha: totals.payouts_approved_poisha,
                 paid_poisha: totals.payouts_paid_poisha,
+                rejected_poisha: totals.payouts_rejected_poisha,
             },
             charges_poisha: totals.charges_poisha,
+            promotion_charges_poisha: totals.promotion_charges_poisha,
+            subscription_charges_poisha: totals.subscription_charges_poisha,
             coupons: AdminCouponTotals {
-                redemptions: totals.coupon_redemptions,
-                discount_poisha: totals.coupon_discount_poisha,
+                redemptions: coupon_usage.gross_redemptions,
+                discount_poisha: coupon_usage.gross_discount_poisha,
+                cancelled_redemptions: coupon_usage.cancelled_redemptions,
+                cancelled_discount_poisha: coupon_usage.cancelled_discount_poisha,
+                returned_discount_poisha,
+                net_discount_poisha: coupon_usage.gross_discount_poisha
+                    - coupon_usage.cancelled_discount_poisha
+                    - returned_discount_poisha,
             },
             community: AdminCommunityTotals {
                 total_follows: totals.total_follows,
@@ -639,16 +924,10 @@ pub async fn admin_analytics(pool: &PgPool, days: i64) -> Result<AdminAnalytics,
                 store_collections: totals.store_collections,
             },
         },
+        status_breakdown,
         top_stores,
         courier_breakdown,
-        daily: daily_rows
-            .into_iter()
-            .map(|row| AdminDailyRow {
-                date: date_string(row.day),
-                orders: row.orders,
-                gmv_poisha: row.gmv_poisha,
-            })
-            .collect(),
+        daily,
     })
 }
 
