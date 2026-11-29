@@ -350,7 +350,11 @@ async fn adminaudit_gates_registry_summary_and_fail_closed_filters() {
     //    each carrying its registry family and labels.
     let filtered = get_log(&app, &admin, "action=category.create").await;
     assert_eq!(filtered["total"], 3, "filtered total: {filtered}");
-    assert_eq!(filtered["summary"]["total"], 3);
+    // The summary is the WHOLE log's, never the filtered
+    // page's (the notifications by-kind rule): under the
+    // filter it still totals 4, with the registry counts
+    // unchanged.
+    assert_eq!(filtered["summary"]["total"], 4);
     for item in filtered["items"].as_array().expect("filtered items") {
         assert_eq!(item["action"], "category.create");
         assert_eq!(item["family"], "category");
