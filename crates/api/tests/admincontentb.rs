@@ -497,8 +497,8 @@ async fn admincontentb_takedown_restore_semantics() {
     assert_eq!(status, StatusCode::OK, "second takedown lands");
     let (status, _) = call(
         &app,
-        Method::PATCH,
-        &format!("/v1/seller/store/posts/{post_id}"),
+        Method::POST,
+        &format!("/v1/seller/store/posts/{post_id}/status"),
         Some(json!({ "status": "archived" })),
         Some(&seller),
     )
@@ -506,8 +506,8 @@ async fn admincontentb_takedown_restore_semantics() {
     assert_eq!(status, StatusCode::OK, "seller archives");
     let (status, _) = call(
         &app,
-        Method::PATCH,
-        &format!("/v1/seller/store/posts/{post_id}"),
+        Method::POST,
+        &format!("/v1/seller/store/posts/{post_id}/status"),
         Some(json!({ "status": "published" })),
         Some(&seller),
     )
