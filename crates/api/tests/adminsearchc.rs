@@ -259,13 +259,15 @@ async fn adminsearchc_real_flow_bare_split_and_capture_boundary() {
     assert_eq!(body["text_searches"], 4, "text: {body}");
     assert_eq!(body["zero_result_total"], 2, "zero total: {body}");
 
-    // The two casings are ONE top group with the combined
-    // count and a mean of exactly the one product found.
+    // The casings are ONE top group — and the group
+    // counts EVERY call with the term, including the
+    // price-filtered zero below: 3 calls, results 1+1+0,
+    // mean 0.7 (the API's one-decimal rounding).
     let group = find_row(&body["top_searches"], "adminsearch")
         .or_else(|| find_row(&body["top_searches"], "Adminsearch"))
         .expect("merged term group");
-    assert_eq!(group["searches"], 2, "group: {group}");
-    assert_eq!(group["avg_results"].as_f64(), Some(1.0), "group: {group}");
+    assert_eq!(group["searches"], 3, "group: {group}");
+    assert_eq!(group["avg_results"].as_f64(), Some(0.7), "group: {group}");
 
     // The zero list splits bare from filtered against the
     // REAL stored shapes: the price-filtered zero is not
