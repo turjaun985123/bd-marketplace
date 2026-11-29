@@ -5334,6 +5334,197 @@ pub fn notification_kind_labels(kind: &str) -> Option<(&'static str, &'static st
         .map(|(_, bn, en)| (*bn, *en))
 }
 
+/// One registered admin audit action (admin audit
+/// remake): the exact string the writer passes to
+/// `record_admin_action`, the family it groups under,
+/// its bilingual operator-facing labels, and whether
+/// it is a LEGACY string — one that predates the
+/// dotted `family.verb` convention and is kept
+/// verbatim because existing rows and tests pin it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditAction {
+    pub value: &'static str,
+    pub family: &'static str,
+    pub label_bn: &'static str,
+    pub label_en: &'static str,
+    pub legacy: bool,
+}
+
+/// The admin audit action families (admin audit
+/// remake), in display order: value plus bilingual
+/// labels. Every [`AUDIT_ACTIONS`] entry's family
+/// appears here exactly once (a unit test pins it).
+pub const AUDIT_ACTION_FAMILIES: &[(&str, &str, &str)] = &[
+    ("payout", "পে-আউট", "Payout"),
+    ("store", "স্টোর", "Store"),
+    ("product", "পণ্য", "Product"),
+    ("settings", "সেটিংস", "Settings"),
+    ("verification", "যাচাইকরণ", "Verification"),
+    ("qna", "প্রশ্নোত্তর", "Q&A"),
+    ("coupon", "কুপন", "Coupon"),
+    ("return", "রিটার্ন", "Return"),
+    ("user", "ব্যবহারকারী", "User"),
+    ("gift_card", "গিফট কার্ড", "Gift card"),
+    ("banner", "ব্যানার", "Banner"),
+    ("collection", "কালেকশন", "Collection"),
+    ("flash_sale", "ফ্ল্যাশ সেল", "Flash sale"),
+    ("category", "ক্যাটাগরি", "Category"),
+    ("content", "কনটেন্ট", "Content"),
+    ("media", "মিডিয়া", "Media"),
+    ("notification", "নোটিফিকেশন", "Notification"),
+    ("shipment", "শিপমেন্ট", "Shipment"),
+];
+
+/// The admin audit action registry (admin audit
+/// remake): EVERY action string any code path can
+/// write to `admin_audit_log`, in ONE place — the
+/// [`NOTIFICATION_KINDS`] pattern applied to the
+/// audit vocabulary. Before this list the vocabulary
+/// lived in the `audit` module's doc comment, the
+/// README table, and a hand-copied array in the
+/// audit page — three lists that drifted: the
+/// product and shipment families were written by
+/// code and documented in the module doc but missing
+/// from the README table and the page's filter, so
+/// those rows could never be filtered for. The
+/// admin audit view now takes its filters, family
+/// grouping and labels from here (through the API),
+/// and a domain unit test pins the registry against
+/// the full census list. An unknown action (a future
+/// wave's) is NOT an error anywhere: rows still
+/// list, labelled by their raw value — but the
+/// action FILTER fails closed, so a typo'd filter is
+/// a 400 rather than a silent empty page.
+///
+/// `payout.transition` is registered although no
+/// current code path can write it: it is the
+/// defensive fallback arm of the payout transition
+/// match, kept so that if a future payout status
+/// ever reaches it, its rows are documented and
+/// filterable instead of orphaned.
+pub const AUDIT_ACTIONS: &[AuditAction] = &[
+    AuditAction { value: "payout.approve", family: "payout", label_bn: "পে-আউট অনুমোদিত", label_en: "Payout approved", legacy: false },
+    AuditAction { value: "payout.reject", family: "payout", label_bn: "পে-আউট প্রত্যাখ্যাত", label_en: "Payout rejected", legacy: false },
+    AuditAction { value: "payout.mark_paid", family: "payout", label_bn: "পে-আউট পরিশোধিত চিহ্নিত", label_en: "Payout marked paid", legacy: false },
+    AuditAction { value: "payout.transition", family: "payout", label_bn: "পে-আউট অবস্থা পরিবর্তন", label_en: "Payout status change", legacy: false },
+    AuditAction { value: "store.suspend", family: "store", label_bn: "স্টোর স্থগিত", label_en: "Store suspended", legacy: false },
+    AuditAction { value: "store.reactivate", family: "store", label_bn: "স্টোর পুনরায় চালু", label_en: "Store reactivated", legacy: false },
+    AuditAction { value: "product.takedown", family: "product", label_bn: "পণ্য সরিয়ে নেওয়া", label_en: "Product taken down", legacy: false },
+    AuditAction { value: "product.restore", family: "product", label_bn: "পণ্য ফিরিয়ে দেওয়া", label_en: "Product restored", legacy: false },
+    AuditAction { value: "settings.update", family: "settings", label_bn: "সেটিংস হালনাগাদ", label_en: "Settings updated", legacy: false },
+    AuditAction { value: "verification.approve", family: "verification", label_bn: "যাচাইকরণ অনুমোদিত", label_en: "Verification approved", legacy: false },
+    AuditAction { value: "verification.reject", family: "verification", label_bn: "যাচাইকরণ প্রত্যাখ্যাত", label_en: "Verification rejected", legacy: false },
+    AuditAction { value: "verification.view_full_nid", family: "verification", label_bn: "পূর্ণ NID দেখা হয়েছে", label_en: "Full NID viewed", legacy: false },
+    AuditAction { value: "qna.hide", family: "qna", label_bn: "প্রশ্ন লুকানো", label_en: "Question hidden", legacy: false },
+    AuditAction { value: "qna.unhide", family: "qna", label_bn: "প্রশ্ন দেখানো", label_en: "Question unhidden", legacy: false },
+    AuditAction { value: "coupon.create", family: "coupon", label_bn: "কুপন তৈরি", label_en: "Coupon created", legacy: false },
+    AuditAction { value: "coupon.deactivate", family: "coupon", label_bn: "কুপন বন্ধ", label_en: "Coupon deactivated", legacy: false },
+    AuditAction { value: "coupon.reactivate", family: "coupon", label_bn: "কুপন পুনরায় চালু", label_en: "Coupon reactivated", legacy: false },
+    AuditAction { value: "coupon.update_terms", family: "coupon", label_bn: "কুপনের শর্ত হালনাগাদ", label_en: "Coupon terms updated", legacy: false },
+    AuditAction { value: "return.refund_done", family: "return", label_bn: "রিফান্ড সম্পন্ন চিহ্নিত", label_en: "Refund marked done", legacy: false },
+    AuditAction { value: "user.set_admin", family: "user", label_bn: "অ্যাডমিন দেওয়া হয়েছে", label_en: "Admin granted", legacy: false },
+    AuditAction { value: "user.unset_admin", family: "user", label_bn: "অ্যাডমিন তুলে নেওয়া হয়েছে", label_en: "Admin revoked", legacy: false },
+    AuditAction { value: "gift_card.disable", family: "gift_card", label_bn: "গিফট কার্ড বন্ধ", label_en: "Gift card disabled", legacy: false },
+    AuditAction { value: "gift_card.enable", family: "gift_card", label_bn: "গিফট কার্ড চালু", label_en: "Gift card enabled", legacy: false },
+    AuditAction { value: "gift_card.adjust", family: "gift_card", label_bn: "গিফট কার্ড সমন্বয়", label_en: "Gift card adjusted", legacy: false },
+    AuditAction { value: "banner.create", family: "banner", label_bn: "ব্যানার তৈরি", label_en: "Banner created", legacy: false },
+    AuditAction { value: "banner.update", family: "banner", label_bn: "ব্যানার হালনাগাদ", label_en: "Banner updated", legacy: false },
+    AuditAction { value: "banner.delete", family: "banner", label_bn: "ব্যানার মোছা", label_en: "Banner deleted", legacy: false },
+    AuditAction { value: "banner.reorder", family: "banner", label_bn: "ব্যানার পুনর্বিন্যাস", label_en: "Banners reordered", legacy: false },
+    AuditAction { value: "banner.image_upload", family: "banner", label_bn: "ব্যানারের ছবি আপলোড", label_en: "Banner image uploaded", legacy: false },
+    AuditAction { value: "banner.image_delete", family: "banner", label_bn: "ব্যানারের ছবি মোছা", label_en: "Banner image deleted", legacy: false },
+    AuditAction { value: "collection.create", family: "collection", label_bn: "কালেকশন তৈরি", label_en: "Collection created", legacy: false },
+    AuditAction { value: "collection.update", family: "collection", label_bn: "কালেকশন হালনাগাদ", label_en: "Collection updated", legacy: false },
+    AuditAction { value: "collection.delete", family: "collection", label_bn: "কালেকশন মোছা", label_en: "Collection deleted", legacy: false },
+    AuditAction { value: "collection.reorder", family: "collection", label_bn: "কালেকশন পুনর্বিন্যাস", label_en: "Collections reordered", legacy: false },
+    AuditAction { value: "collection.set_products", family: "collection", label_bn: "কালেকশনের পণ্য নির্ধারণ", label_en: "Collection products set", legacy: false },
+    AuditAction { value: "flash_sale.create", family: "flash_sale", label_bn: "ফ্ল্যাশ সেল তৈরি", label_en: "Flash sale created", legacy: false },
+    AuditAction { value: "flash_sale.update", family: "flash_sale", label_bn: "ফ্ল্যাশ সেল হালনাগাদ", label_en: "Flash sale updated", legacy: false },
+    AuditAction { value: "flash_sale.delete", family: "flash_sale", label_bn: "ফ্ল্যাশ সেল মোছা", label_en: "Flash sale deleted", legacy: false },
+    AuditAction { value: "flash_sale.set_items", family: "flash_sale", label_bn: "ফ্ল্যাশ সেলের আইটেম নির্ধারণ", label_en: "Flash sale items set", legacy: false },
+    AuditAction { value: "category.create", family: "category", label_bn: "ক্যাটাগরি তৈরি", label_en: "Category created", legacy: false },
+    AuditAction { value: "category.update", family: "category", label_bn: "ক্যাটাগরি হালনাগাদ", label_en: "Category updated", legacy: false },
+    AuditAction { value: "category.delete", family: "category", label_bn: "ক্যাটাগরি মোছা", label_en: "Category deleted", legacy: false },
+    AuditAction { value: "category.reorder", family: "category", label_bn: "ক্যাটাগরি পুনর্বিন্যাস", label_en: "Categories reordered", legacy: false },
+    AuditAction { value: "category.merge", family: "category", label_bn: "ক্যাটাগরি একীভূত", label_en: "Category merged", legacy: false },
+    AuditAction { value: "category.import", family: "category", label_bn: "ক্যাটাগরি আমদানি", label_en: "Categories imported", legacy: false },
+    AuditAction { value: "content.takedown", family: "content", label_bn: "কনটেন্ট সরিয়ে নেওয়া", label_en: "Content taken down", legacy: false },
+    AuditAction { value: "content.restore", family: "content", label_bn: "কনটেন্ট ফিরিয়ে দেওয়া", label_en: "Content restored", legacy: false },
+    AuditAction { value: "content_post_status", family: "content", label_bn: "পোস্টের অবস্থা পরিবর্তন (লেগ্যাসি)", label_en: "Post status changed (legacy)", legacy: true },
+    AuditAction { value: "content_page_status", family: "content", label_bn: "পেজের অবস্থা পরিবর্তন (লেগ্যাসি)", label_en: "Page status changed (legacy)", legacy: true },
+    AuditAction { value: "media_delete", family: "media", label_bn: "পণ্যের ছবি মোছা (লেগ্যাসি)", label_en: "Product image deleted (legacy)", legacy: true },
+    AuditAction { value: "notification.view_body", family: "notification", label_bn: "নোটিফিকেশনের বিবরণ দেখা", label_en: "Notification body viewed", legacy: false },
+    AuditAction { value: "notification.retry", family: "notification", label_bn: "নোটিফিকেশন আবার পাঠানো", label_en: "Notification retried", legacy: false },
+    AuditAction { value: "notification.broadcast", family: "notification", label_bn: "ঘোষণা সম্প্রচার", label_en: "Announcement broadcast", legacy: false },
+    AuditAction { value: "shipment.refresh", family: "shipment", label_bn: "শিপমেন্ট হালনাগাদ", label_en: "Shipment refreshed", legacy: false },
+];
+
+/// Whether `value` is a registered audit action
+/// (admin audit remake): the admin list's action
+/// filter validates against the registry, so a
+/// typo'd filter is a 400 rather than a silent
+/// empty page.
+pub fn is_audit_action(value: &str) -> bool {
+    AUDIT_ACTIONS.iter().any(|entry| entry.value == value)
+}
+
+/// The registry entry for one audit action, or
+/// `None` for an unregistered (future) action —
+/// callers fall back to the raw value, never to a
+/// guess.
+pub fn audit_action_info(value: &str) -> Option<&'static AuditAction> {
+    AUDIT_ACTIONS.iter().find(|entry| entry.value == value)
+}
+
+/// Whether `value` is a registered audit action
+/// family (admin audit remake): the admin list's
+/// family filter validates against this list.
+pub fn is_audit_action_family(value: &str) -> bool {
+    AUDIT_ACTION_FAMILIES.iter().any(|(family, _, _)| *family == value)
+}
+
+/// The family one audit action belongs to (admin
+/// audit remake): the registry's family for a
+/// registered action; for an unregistered action,
+/// the dotted prefix when there is one (a future
+/// `family.verb` string groups under its own
+/// prefix), else the raw value.
+pub fn audit_action_family(value: &str) -> String {
+    if let Some(info) = audit_action_info(value) {
+        return info.family.to_string();
+    }
+    match value.split_once('.') {
+        Some((prefix, _)) if !prefix.is_empty() => prefix.to_string(),
+        _ => value.to_string(),
+    }
+}
+
+/// Sort orders for the admin audit-log list (admin
+/// audit remake). `Newest` is the pre-remake
+/// behaviour and the default; `Oldest` is the
+/// forensic read (start from the beginning of a
+/// window). The API layer maps each variant to a
+/// fixed ORDER BY fragment with an id tiebreaker —
+/// user input never reaches the SQL text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditSort {
+    Newest,
+    Oldest,
+}
+
+/// Validate an admin audit-log `sort` parameter
+/// (admin audit remake): absent means
+/// [`AuditSort::Newest`]; an unknown value is an
+/// error naming the allowed set, in the style of
+/// [`validate_notification_list_sort`].
+pub fn validate_audit_list_sort(sort: Option<&str>) -> Result<AuditSort, &'static str> {
+    match sort {
+        None | Some("newest") => Ok(AuditSort::Newest),
+        Some("oldest") => Ok(AuditSort::Oldest),
+        Some(_) => Err("sort must be one of: newest, oldest"),
+    }
+}
+
 /// Maximum length of a platform announcement, in
 /// characters (admin notifications remake). An
 /// announcement body is an SMS: 480 characters is a few
@@ -14987,6 +15178,130 @@ mod tests {
         }
         assert!(!is_notification_kind("some_future_kind"));
         assert!(notification_kind_labels("some_future_kind").is_none());
+    }
+
+    #[test]
+    fn audit_action_registry_covers_the_whole_census() {
+        // The registry is the admin audit view's
+        // filter/label source: every action string any
+        // `record_admin_action` call site can write
+        // (the surface-21 census list, including the
+        // unreachable `payout.transition` fallback arm
+        // and the three legacy strings) must appear
+        // exactly once, under a registered family, or
+        // the drift this list exists to end is back
+        // (the product and shipment families shipped
+        // unfilterable).
+        let census = [
+            "payout.approve",
+            "payout.reject",
+            "payout.mark_paid",
+            "payout.transition",
+            "store.suspend",
+            "store.reactivate",
+            "product.takedown",
+            "product.restore",
+            "settings.update",
+            "verification.approve",
+            "verification.reject",
+            "verification.view_full_nid",
+            "qna.hide",
+            "qna.unhide",
+            "coupon.create",
+            "coupon.deactivate",
+            "coupon.reactivate",
+            "coupon.update_terms",
+            "return.refund_done",
+            "user.set_admin",
+            "user.unset_admin",
+            "gift_card.disable",
+            "gift_card.enable",
+            "gift_card.adjust",
+            "banner.create",
+            "banner.update",
+            "banner.delete",
+            "banner.reorder",
+            "banner.image_upload",
+            "banner.image_delete",
+            "collection.create",
+            "collection.update",
+            "collection.delete",
+            "collection.reorder",
+            "collection.set_products",
+            "flash_sale.create",
+            "flash_sale.update",
+            "flash_sale.delete",
+            "flash_sale.set_items",
+            "category.create",
+            "category.update",
+            "category.delete",
+            "category.reorder",
+            "category.merge",
+            "category.import",
+            "content.takedown",
+            "content.restore",
+            "content_post_status",
+            "content_page_status",
+            "media_delete",
+            "notification.view_body",
+            "notification.retry",
+            "notification.broadcast",
+            "shipment.refresh",
+        ];
+        assert_eq!(AUDIT_ACTIONS.len(), census.len());
+        for action in census {
+            assert!(is_audit_action(action), "registry misses {action}");
+            let info = audit_action_info(action).expect("info");
+            assert_eq!(
+                AUDIT_ACTIONS
+                    .iter()
+                    .filter(|entry| entry.value == action)
+                    .count(),
+                1,
+                "registry lists {action} once"
+            );
+            assert!(
+                !info.label_bn.is_empty() && !info.label_en.is_empty(),
+                "labels for {action}"
+            );
+            assert!(
+                is_audit_action_family(info.family),
+                "family of {action} is registered"
+            );
+            assert_eq!(audit_action_family(action), info.family);
+            // Legacy is exactly the three pre-convention
+            // underscore strings.
+            assert_eq!(
+                info.legacy,
+                !action.contains('.'),
+                "legacy flag for {action}"
+            );
+        }
+        // Every registered family is used by at least
+        // one action, and every family's labels are
+        // non-empty.
+        for (family, label_bn, label_en) in AUDIT_ACTION_FAMILIES {
+            assert!(!label_bn.is_empty() && !label_en.is_empty());
+            assert!(
+                AUDIT_ACTIONS.iter().any(|entry| entry.family == *family),
+                "family {family} has no actions"
+            );
+        }
+        assert!(!is_audit_action("some.future_action"));
+        assert!(audit_action_info("some.future_action").is_none());
+        assert!(!is_audit_action_family("some_family"));
+        // An unregistered dotted action groups under
+        // its own prefix; an undotted one under itself.
+        assert_eq!(audit_action_family("future.verb"), "future");
+        assert_eq!(audit_action_family("future_verb"), "future_verb");
+        // The sort validator: absent/newest default,
+        // oldest accepted, anything else an error.
+        assert_eq!(validate_audit_list_sort(None), Ok(AuditSort::Newest));
+        assert_eq!(
+            validate_audit_list_sort(Some("oldest")),
+            Ok(AuditSort::Oldest)
+        );
+        assert!(validate_audit_list_sort(Some("random")).is_err());
     }
 
     #[test]

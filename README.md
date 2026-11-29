@@ -1754,7 +1754,7 @@ Wave 28 (security hardening + the admin audit log):
 
 | Method | Path | What it does |
 | --- | --- | --- |
-| GET | `/v1/admin/audit-log?page=&per_page=&action=` | Admin (403 otherwise). The audit entries, newest first; `action` filters to one action; `limit` is accepted as an alias of `per_page` |
+| GET | `/v1/admin/audit-log?page=&per_page=&action=&family=&target_type=&target_id=&admin_id=&from=&to=&sort=` | Admin (403 otherwise). The audit entries (canon envelope with a whole-log `summary`), newest first (`sort=oldest` reverses); `action` filters to one registered action, `family` to one action family, `target_type`/`target_id` to one target, `admin_id` to one acting admin, `from`/`to` bound a range of Asia/Dhaka calendar days; unknown filter values are a 400, never a silent empty page; `limit` is accepted as an alias of `per_page` (extended by the admin audit remake — see its note under the audit table below) |
 
 Everything else in this wave is behaviour of existing
 surfaces, not new endpoints:
@@ -1831,6 +1831,7 @@ miss one that committed:
 | --- | --- | --- |
 | `payout.approve` / `payout.reject` / `payout.mark_paid` | payout id | the payout transition (detail: `{from, to}`, plus `note` on a rejection — required since the admin payouts remake — and `payment_reference` on a mark-paid; account numbers and phones are never written to the log) |
 | `store.suspend` / `store.reactivate` | store id | the store status change |
+| `product.takedown` / `product.restore` | product id | the admin product takedown flag (since the admin products remake; detail: takedown `{reason, store_id, previous_status}`, restore `{note, previous_reason, previous_hidden_by}` — the reason is REQUIRED in both directions and restore preserves the outgoing reason + hider because restoring clears them from the row). This row and the `shipment.refresh` row below were written by code and documented in the API module from their remakes on, but missing from this table and from the audit page's filters until the admin audit remake registered them in both |
 | `settings.update` | — | the settings patch (detail: `{changed_keys}` — key NAMES only, never values; a no-op patch writes no row) |
 | `verification.approve` / `verification.reject` | store id | the KYC decision (detail: the granted tier, resp. the reviewer note the seller reads; since the admin verifications remake also `document_present`, `no_document_override` and the decided `version`) |
 | `verification.view_full_nid` | store id | the audited full-NID reveal (detail: `{reason, nid_last4, status}` — the admin's stated reason; the full number is NEVER a detail value) |
@@ -1846,6 +1847,7 @@ miss one that committed:
 | `content.takedown` / `content.restore` | page / post id | the admin content takedown flag (since the admin content remake; detail: takedown `{reason, store_id, previous_status, kind}`, restore `{note, previous_reason, previous_hidden_by, kind}` — the reason is REQUIRED in both directions and restore preserves the outgoing reason + hider because restoring clears them from the row). The Wave 59 admin status writes also write here, under their original un-dotted strings `content_post_status` / `content_page_status` (detail `{from, to, store_id}`; pinned by the Wave 59 tests and by every row already written, so they are registered, never renamed) |
 | `media_delete` | product image id | the admin media delete (since Wave 51; detail completed by the admin media remake: `{product_id, store_id, reason, forced, references, source, storage_key, external_url, content_hash, original_filename, is_primary, variant_id, size_bytes}` — a full snapshot, because the row and its objects are gone afterwards; the reason is REQUIRED and the delete notifies the store owner with it). The action keeps its original un-dotted string: pinned by the Wave 51 tests and by every row already written, so it is registered, never renamed |
 | `notification.view_body`, `notification.retry`, `notification.broadcast` | notification id (broadcast: none) | the admin notifications remake: `view_body` is the gated read of one row's stored body — detail `{reason, kind, status}` (the reason is REQUIRED and validated like the NID reveal's; the body itself, the phone and the payload are NEVER detail values, and the audit row commits before the body is released). `retry` returns one FAILED row to `pending` with a fresh attempt budget — detail `{kind, previous_attempts, previous_last_error}`. `broadcast` queues a platform announcement to an audience — detail `{audience, recipients, text}` (the text is admin-authored copy, recorded so the log can answer what was queued to whom) |
+| `shipment.refresh` | shipment id | the admin-triggered tracking refresh, written ONLY when the refresh ADVANCES the shipment, inside the refresh's own transaction (since the admin shipments remake; detail `{from, to, raw_status, courier, sub_order_id}` — unchanged refreshes, worker polls and participant refreshes are never audited). See the `product.takedown` row above for this row's registration history |
 
 The read side identifies the acting admin by MASKED
 phone only. What is never logged: any secret value
@@ -1861,10 +1863,84 @@ are set by the API and (subset) by the Next.js config;
 anything deployed in front of them (a reverse proxy
 that strips or overrides headers) can silently undo
 them — verify with `curl -I` after deploying. The
-audit log covers the sixteen admin action families above;
+audit log covers the eighteen admin action families above;
 seller-side and buyer-side actions are not in it (their
 own histories — stock adjustments, payment events —
 already exist from earlier waves).
+
+**Admin audit remake.** The four vocabulary lists had
+drifted independently: the writers (54 strings: 51
+dotted + the 3 legacy underscore strings
+`content_post_status`, `content_page_status`,
+`media_delete`), the `audit` module's doc (53 — every
+live string), this table (50), and the audit page's
+hand-copied filter (the same 50). The product and
+shipment families were the live gap — written and
+documented, but unfilterable and untabled. The
+canonical registry is now `domain::AUDIT_ACTIONS`
+(every writable string with its family, bilingual
+labels, and a legacy flag for the three pre-convention
+strings, which are registered, never renamed — they
+are pinned by the Wave 51/59 tests and by every row
+already written), with `domain::AUDIT_ACTION_FAMILIES`
+for the 18 families; a domain unit test pins the
+registry against the full census list. One string is
+registered although no current code path can write
+it: `payout.transition`, the payout transition
+match's defensive fallback arm (the domain gate
+admits only approve/reject/mark_paid) — registered so
+a future payout status cannot orphan its rows. The
+read side is rebuilt to the list canon: validated
+filters that fail closed (action and family against
+the registry, target type against the written set,
+`target_id` free-form — an unknown id is an honest
+empty list — `admin_id` parsed in-handler, `from`/
+`to` as Asia/Dhaka calendar days, half-open, and a
+`newest`/`oldest` sort with an id tiebreaker), the
+canon envelope plus a whole-log `summary`
+(registry-driven `by_action`/`by_family`, zero-filled,
+and `by_target_type`) that feeds the rebuilt page's
+chips and filters; the count and the page query share
+one predicate and the users join is a LEFT JOIN, so
+`total` can never promise rows the pages cannot show.
+**Immutability verdict:** the log was append-only by
+code discipline (one INSERT writer, a GET-only route,
+an FK with NO ACTION so an acting admin's user row
+cannot be deleted out from under their rows) but not
+at the database level; migration 0084 seals row-level
+UPDATE/DELETE with an append-only trigger and adds
+the `(action, created_at)` and `(admin_user_id,
+created_at)` indexes the filtered reads needed.
+TRUNCATE remains possible for the application role
+(the test suites reset the table with it) — fully
+sealing the table would need a separate read-only
+database role, a deployment decision. **Masking
+verdict:** no writer logs a secret, a full phone, a
+full NID, or a gift-card code/hash — but four detail
+keys could republish sensitive text through this
+viewer, so the audit-log list masks on read (stored
+rows are never rewritten; per-target histories on
+other surfaces keep their own display rules): a
+broadcast's `text` and a retry's
+`previous_last_error` are replaced whole, digit runs
+of 7+ inside `note`/`reason`/`previous_reason`/
+`payment_reference`/`refund_reference` are masked
+(those validators carry no digit-run guard, so a
+pasted wallet number must not ride out), a media
+row's `storage_key` collapses to its final segment,
+and an `external_url` loses its query string. **Not
+built:** a `?id=` deep link into entity detail — no
+admin page accepts one today (every detail is
+click-driven in-page state), so rows link to the
+target's list page and show the full id to find
+there; the `question` target has no admin page at
+all. For rows whose target was deleted (banner,
+collection, flash-sale and category deletes,
+category merges, media deletes, seller-deleted posts
+and pages) the expanded detail is the surviving
+record and renders in full. There is still no
+retention or archival: the log grows by design, one
+row per consequential admin action.
 
 **Real (Wave 29):** the notification outbox + a real
 worker. A new workspace crate (`crates/notify`) owns the

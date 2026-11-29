@@ -7475,10 +7475,57 @@ export interface AdminAuditEntry {
   admin_user_id: string;
   admin_phone_masked: string;
   action: string;
+  /** The registry family the action groups under. */
+  family: string;
+  action_label_bn: string;
+  action_label_en: string;
   target_type: string;
   target_id: string | null;
   detail: Record<string, unknown> | null;
   created_at: string;
+}
+
+/** Whole-log counts for one action family (admin audit remake). */
+export interface AdminAuditFamilyCount {
+  family: string;
+  label_bn: string;
+  label_en: string;
+  total: number;
+}
+
+/**
+ * Whole-log counts for one registered audit action
+ * (admin audit remake). The audit page's action filter
+ * is fed from this list — it comes from the domain
+ * registry through the API, so the filter can never
+ * drift from the vocabulary the writers use.
+ */
+export interface AdminAuditActionCount {
+  action: string;
+  family: string;
+  label_bn: string;
+  label_en: string;
+  legacy: boolean;
+  total: number;
+}
+
+/** Whole-log counts for one target type (admin audit remake). */
+export interface AdminAuditTargetTypeCount {
+  target_type: string;
+  total: number;
+}
+
+/**
+ * The audit list's summary block: counts over the
+ * WHOLE log (never the filtered page) — the total,
+ * per-family and per-action counts driven by the
+ * registry, and per-target-type counts.
+ */
+export interface AdminAuditSummary {
+  total: number;
+  by_family: AdminAuditFamilyCount[];
+  by_action: AdminAuditActionCount[];
+  by_target_type: AdminAuditTargetTypeCount[];
 }
 
 export interface AdminAuditList {
@@ -7486,17 +7533,36 @@ export interface AdminAuditList {
   total: number;
   page: number;
   limit: number;
+  summary: AdminAuditSummary;
 }
 
 /** GET /v1/admin/audit-log — admin only (the API answers 403 otherwise). */
 export function getAdminAuditLog(
   token: string,
-  params?: { page?: number; perPage?: number; action?: string }
+  params?: {
+    page?: number;
+    perPage?: number;
+    action?: string;
+    family?: string;
+    targetType?: string;
+    targetId?: string;
+    adminId?: string;
+    from?: string;
+    to?: string;
+    sort?: string;
+  }
 ): Promise<AdminAuditList> {
   const search = new URLSearchParams();
   if (params?.page) search.set("page", String(params.page));
   if (params?.perPage) search.set("per_page", String(params.perPage));
   if (params?.action) search.set("action", params.action);
+  if (params?.family) search.set("family", params.family);
+  if (params?.targetType) search.set("target_type", params.targetType);
+  if (params?.targetId) search.set("target_id", params.targetId);
+  if (params?.adminId) search.set("admin_id", params.adminId);
+  if (params?.from) search.set("from", params.from);
+  if (params?.to) search.set("to", params.to);
+  if (params?.sort) search.set("sort", params.sort);
   const qs = search.toString();
   return call(`/v1/admin/audit-log${qs ? `?${qs}` : ""}`, { token });
 }

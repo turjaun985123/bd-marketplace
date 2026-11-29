@@ -5,7 +5,14 @@
 //! rolled back, and never misses one that committed.
 //!
 //! The action vocabulary (string literals at the call sites,
-//! listed here so the vocabulary lives in exactly one place):
+//! listed here so the vocabulary lives in exactly one place).
+//! Since the admin audit remake the CANONICAL registry is
+//! `domain::AUDIT_ACTIONS` — every string below appears
+//! there with its family and bilingual labels, the admin
+//! audit page's filters are fed from it through the API,
+//! and a domain unit test pins the registry against the
+//! full census list. This prose remains the per-action
+//! detail documentation; the registry is the vocabulary.
 //!
 //! - `payout.approve`, `payout.reject`, `payout.mark_paid` —
 //!   target `payout`, detail `{from, to}` (plus `note` on a
@@ -13,6 +20,13 @@
 //!   payouts remake — and `payment_reference` on a
 //!   mark-paid: non-secret proof-of-payment context. Account
 //!   numbers and phones are NEVER written here).
+//!   `payout.transition` is the transition match's
+//!   defensive fallback arm: no current caller can reach
+//!   it (the domain transition gate admits only the three
+//!   targets above), but it is registered in
+//!   `domain::AUDIT_ACTIONS` so that if a future payout
+//!   status ever lands there, its rows are documented
+//!   and filterable instead of orphaned.
 //! - `store.suspend`, `store.reactivate` — target `store`,
 //!   detail `{status}` (plus `note` on a suspension — the
 //!   reason, required since the admin stores remake).
@@ -229,13 +243,32 @@
 //! carry identifiers and non-secret context only. The read side
 //! shows the acting admin as a MASKED phone (`domain::mask_phone`),
 //! matching how buyers are displayed in reviews and Q&A.
+//!
+//! The audit-LOG read side (`list_audit_log` only — the
+//! per-target histories keep their owning surfaces' own
+//! display rules) additionally MASKS detail values the
+//! writers could not keep clean (admin audit remake):
+//! a broadcast's `text` and a retry's
+//! `previous_last_error` are replaced whole (the first
+//! is a notification body — the gated-read rule — and
+//! the second is uncontrolled gateway text); digit runs
+//! of 7+ inside the free-text `note` / `reason` /
+//! `previous_reason` fields and inside
+//! `payment_reference` / `refund_reference` are masked
+//! (those validators carry no digit-run guard, so a
+//! pasted wallet or phone number must not republish
+//! through this viewer); a media row's `storage_key`
+//! collapses to its final segment and an `external_url`
+//! loses its query string (a pasted signed URL must not
+//! leak its signature). Masking is read-side only — the
+//! stored rows are never rewritten.
 
 use axum::{
     extract::{Query, State},
     Json,
 };
-use chrono::{DateTime, Utc};
-use domain::mask_phone;
+use chrono::{DateTime, NaiveDate, Utc};
+use domain::{mask_phone, AuditSort};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
@@ -278,12 +311,16 @@ pub async fn record_admin_action(
 
 /// One audit row as stored, plus the acting admin's phone
 /// (joined from `users`); the phone is masked before the row
-/// leaves this module.
+/// leaves this module. The phone is an `Option` because the
+/// audit-log list LEFT JOINs (see [`list_audit_log`]): a row
+/// whose admin user is somehow gone must still list — the
+/// log is the record, and a missing actor row must not make
+/// history invisible.
 #[derive(FromRow)]
 struct AuditRow {
     id: Uuid,
     admin_user_id: Uuid,
-    admin_phone: String,
+    admin_phone: Option<String>,
     action: String,
     target_type: String,
     target_id: Option<String>,
@@ -292,100 +329,559 @@ struct AuditRow {
 }
 
 /// One audit entry as the admin UI sees it: the acting admin
-/// identified by masked phone only.
+/// identified by masked phone only, the action labelled from
+/// the registry (`domain::AUDIT_ACTIONS`) with its family.
+/// An unregistered (future) action falls back to its raw
+/// value as both labels — never to a guess.
 #[derive(Debug, Serialize)]
 pub struct AdminAuditEntry {
     pub id: Uuid,
     pub admin_user_id: Uuid,
     pub admin_phone_masked: String,
     pub action: String,
+    pub family: String,
+    pub action_label_bn: String,
+    pub action_label_en: String,
     pub target_type: String,
     pub target_id: Option<String>,
     pub detail: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
 }
 
-/// A page of audit entries plus the total count.
+/// Whole-log counts for one family (admin audit remake):
+/// the audit page's family filter chips.
+#[derive(Debug, Serialize)]
+pub struct AdminAuditFamilyCount {
+    pub family: String,
+    pub label_bn: String,
+    pub label_en: String,
+    pub total: i64,
+}
+
+/// Whole-log counts for one registered action (admin
+/// audit remake): the audit page's action filter is fed
+/// from this list — it comes from the domain registry
+/// through the API, so the filter can never drift from
+/// the vocabulary the writers use.
+#[derive(Debug, Serialize)]
+pub struct AdminAuditActionCount {
+    pub action: String,
+    pub family: String,
+    pub label_bn: String,
+    pub label_en: String,
+    pub legacy: bool,
+    pub total: i64,
+}
+
+/// Whole-log counts for one target type (admin audit
+/// remake): feeds the audit page's target-type filter.
+#[derive(Debug, Serialize)]
+pub struct AdminAuditTargetTypeCount {
+    pub target_type: String,
+    pub total: i64,
+}
+
+/// The audit list envelope's summary block: counts over
+/// the WHOLE log (never the filtered page), derived one
+/// way — a single GROUP BY action / target_type read,
+/// with the per-action and per-family lists driven by
+/// the registry (zero-filled), so a registered action
+/// with no rows still appears in the filter.
+#[derive(Debug, Serialize)]
+pub struct AdminAuditSummary {
+    pub total: i64,
+    pub by_family: Vec<AdminAuditFamilyCount>,
+    pub by_action: Vec<AdminAuditActionCount>,
+    pub by_target_type: Vec<AdminAuditTargetTypeCount>,
+}
+
+/// A page of audit entries plus the total count and the
+/// whole-log summary.
 #[derive(Debug, Serialize)]
 pub struct AdminAuditList {
     pub items: Vec<AdminAuditEntry>,
     pub total: i64,
     pub page: i64,
     pub limit: i64,
+    pub summary: AdminAuditSummary,
 }
 
-/// Read the audit log, newest first, optionally filtered to
-/// one action. The detail column comes back as text and is
-/// parsed here (see [`record_admin_action`] for why).
+/// Map one stored row to its API entry. `mask_detail`
+/// applies the audit-log viewer's read-side masking
+/// (see the module doc): only the audit-log list passes
+/// `true`; the per-target histories embedded in other
+/// surfaces' detail views pass `false`, because those
+/// surfaces already made their own display decisions
+/// for the same data (the payout detail shows the
+/// reference the admin recorded; the media detail
+/// shows the storage key).
+fn entry_from_row(row: AuditRow, mask_detail: bool) -> AdminAuditEntry {
+    let (family, label_bn, label_en) = match domain::audit_action_info(&row.action) {
+        Some(info) => (
+            info.family.to_string(),
+            info.label_bn.to_string(),
+            info.label_en.to_string(),
+        ),
+        None => (
+            domain::audit_action_family(&row.action),
+            row.action.clone(),
+            row.action.clone(),
+        ),
+    };
+    let detail = row
+        .detail
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .map(|value| {
+            if mask_detail {
+                mask_audit_detail(value)
+            } else {
+                value
+            }
+        });
+    AdminAuditEntry {
+        id: row.id,
+        admin_user_id: row.admin_user_id,
+        admin_phone_masked: row
+            .admin_phone
+            .as_deref()
+            .map(mask_phone)
+            .unwrap_or_else(|| "—".to_string()),
+        action: row.action,
+        family,
+        action_label_bn: label_bn,
+        action_label_en: label_en,
+        target_type: row.target_type,
+        target_id: row.target_id,
+        detail,
+        created_at: row.created_at,
+    }
+}
+
+/// The marker a fully-masked detail value is replaced
+/// with on the audit-log read side.
+const AUDIT_DETAIL_MASKED: &str = "[masked]";
+
+/// Mask digit runs of 7 or more (Latin or Bengali
+/// digits) inside a free-text detail value, keeping
+/// the first and last three digits — the
+/// `domain::mask_phone` reveal shape. A wallet or
+/// phone number pasted into a note, reason or
+/// payment reference must not republish through the
+/// audit viewer; shorter runs (amounts, counts, short
+/// references) pass through untouched.
+fn mask_digit_runs(text: &str) -> String {
+    fn is_digit(c: char) -> bool {
+        c.is_ascii_digit() || ('\u{09E6}'..='\u{09EF}').contains(&c)
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut run: Vec<char> = Vec::new();
+    let mut flush = |run: &Vec<char>, out: &mut String| {
+        if run.len() >= 7 {
+            out.extend(run.iter().take(3));
+            out.push_str("****");
+            out.extend(run.iter().skip(run.len() - 3));
+        } else {
+            out.extend(run.iter());
+        }
+    };
+    for c in text.chars() {
+        if is_digit(c) {
+            run.push(c);
+        } else {
+            flush(&run, &mut out);
+            run.clear();
+            out.push(c);
+        }
+    }
+    flush(&run, &mut out);
+    out
+}
+
+/// Mask one detail value under its key, recursively.
+/// The key rules (admin audit remake, from the
+/// surface-21 sensitivity census):
+///
+/// - `text` (a broadcast's announcement body) and
+///   `previous_last_error` (uncontrolled gateway
+///   text) are replaced whole — a notification body
+///   is gated content everywhere else on the
+///   platform, and this viewer does not ungate it.
+/// - `note`, `reason`, `previous_reason`,
+///   `payment_reference` and `refund_reference`
+///   carry digit-run masking: their validators have
+///   no digit-run guard, so a pasted number is
+///   masked here instead.
+/// - `storage_key` collapses to its final segment
+///   and `external_url` loses its query/fragment —
+///   a pasted signed URL must not leak its
+///   signature, and the raw object path is the
+///   media surface's to show, not this viewer's.
+///
+/// Everything else renders as stored.
+fn mask_audit_detail_value(key: &str, value: serde_json::Value) -> serde_json::Value {
+    match (key, value) {
+        ("text" | "previous_last_error", serde_json::Value::String(_)) => {
+            serde_json::Value::String(AUDIT_DETAIL_MASKED.to_string())
+        }
+        (
+            "note" | "reason" | "previous_reason" | "payment_reference" | "refund_reference",
+            serde_json::Value::String(text),
+        ) => serde_json::Value::String(mask_digit_runs(&text)),
+        ("storage_key", serde_json::Value::String(key_text)) => {
+            let tail = key_text.rsplit('/').next().unwrap_or(&key_text);
+            serde_json::Value::String(format!("…/{tail}"))
+        }
+        ("external_url", serde_json::Value::String(url)) => {
+            let end = url.find(['?', '#']).unwrap_or(url.len());
+            serde_json::Value::String(url[..end].to_string())
+        }
+        (_, serde_json::Value::Object(map)) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    let masked = mask_audit_detail_value(&k, v);
+                    (k, masked)
+                })
+                .collect(),
+        ),
+        (_, serde_json::Value::Array(items)) => serde_json::Value::Array(
+            items
+                .into_iter()
+                .map(|item| match item {
+                    serde_json::Value::Object(_) => mask_audit_detail_value("", item),
+                    other => other,
+                })
+                .collect(),
+        ),
+        (_, other) => other,
+    }
+}
+
+/// Apply the audit-log viewer's read-side masking to
+/// one row's parsed detail.
+fn mask_audit_detail(detail: serde_json::Value) -> serde_json::Value {
+    mask_audit_detail_value("", detail)
+}
+
+/// The target types an audit row can name (admin
+/// audit remake): every `target_type` literal the
+/// writers pass. The list filter validates against
+/// this set — a typo'd target type is a 400, never a
+/// silent empty page.
+const AUDIT_TARGET_TYPES: &[&str] = &[
+    "payout",
+    "store",
+    "product",
+    "platform_settings",
+    "question",
+    "return_request",
+    "shipment",
+    "category",
+    "coupon",
+    "gift_card",
+    "banner",
+    "collection",
+    "flash_sale",
+    "user",
+    "store_post",
+    "store_page",
+    "product_image",
+    "notification",
+];
+
+/// The validated admin audit-log filters (admin audit
+/// remake). Every filter fails closed: an unregistered
+/// action or family, an unknown target type, a
+/// malformed admin id or a malformed date is a 400
+/// naming the allowed set, never a silently empty
+/// page. Free-form identifiers (`target_id`) are NOT
+/// validated — an unknown id is an honest empty list,
+/// the media store-filter rule.
+pub struct AdminAuditFilters {
+    pub action: Option<String>,
+    pub family_actions: Option<Vec<String>>,
+    pub target_type: Option<String>,
+    pub target_id: Option<String>,
+    pub admin_id: Option<Uuid>,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+    pub sort: AuditSort,
+}
+
+fn admin_audit_filters(query: &AdminAuditQuery) -> Result<AdminAuditFilters, ApiError> {
+    let action = match query.action.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(value) if domain::is_audit_action(value) => Some(value.to_string()),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "action must be a registered audit action",
+            ))
+        }
+    };
+    let family_actions = match query.family.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(family) if domain::is_audit_action_family(family) => Some(
+            domain::AUDIT_ACTIONS
+                .iter()
+                .filter(|entry| entry.family == family)
+                .map(|entry| entry.value.to_string())
+                .collect::<Vec<String>>(),
+        ),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "family must be a registered audit action family",
+            ))
+        }
+    };
+    let target_type = match query
+        .target_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(value) if AUDIT_TARGET_TYPES.contains(&value) => Some(value.to_string()),
+        Some(_) => {
+            return Err(ApiError::bad_request(format!(
+                "target_type must be one of: {}",
+                AUDIT_TARGET_TYPES.join(", ")
+            )))
+        }
+    };
+    let target_id = query
+        .target_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let admin_id = match query
+        .admin_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(value) => Some(Uuid::parse_str(value).map_err(|_| {
+            ApiError::bad_request("admin_id must be a user id (uuid)")
+        })?),
+    };
+    let from = parse_audit_date(query.from.as_deref(), "from")?;
+    let to = parse_audit_date(query.to.as_deref(), "to")?;
+    if let (Some(from), Some(to)) = (from, to) {
+        if from > to {
+            return Err(ApiError::bad_request("from must not be after to"));
+        }
+    }
+    let sort = domain::validate_audit_list_sort(query.sort.as_deref())
+        .map_err(ApiError::bad_request)?;
+    Ok(AdminAuditFilters {
+        action,
+        family_actions,
+        target_type,
+        target_id,
+        admin_id,
+        from,
+        to,
+        sort,
+    })
+}
+
+/// Parse one `YYYY-MM-DD` date filter in the handler:
+/// absent or blank is `None`; a malformed value is a
+/// JSON 400, never an extractor rejection. Dates are
+/// Asia/Dhaka calendar days (see the WHERE fragment):
+/// `from` is that Dhaka day's start, `to` is
+/// inclusive — the predicate runs to the start of
+/// the NEXT Dhaka day.
+fn parse_audit_date(raw: Option<&str>, name: &str) -> Result<Option<NaiveDate>, ApiError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(value) => NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            .map(Some)
+            .map_err(|_| ApiError::bad_request(format!("{name} must be a YYYY-MM-DD date"))),
+    }
+}
+
+/// The fixed ORDER BY fragment for one sort. Every
+/// arm ends in an id tiebreaker so pages never
+/// overlap or skip a row between requests.
+fn audit_order_by(sort: AuditSort) -> &'static str {
+    match sort {
+        AuditSort::Newest => "a.created_at DESC, a.id DESC",
+        AuditSort::Oldest => "a.created_at ASC, a.id ASC",
+    }
+}
+
+/// The filter predicate shared by the count and page
+/// queries — identical by construction, so `total`
+/// always counts exactly the set the pages walk.
+/// `$1` action, `$2` family action set, `$3` target
+/// type, `$4` target id, `$5` acting admin, `$6`
+/// from-date, `$7` to-date (Dhaka calendar days,
+/// half-open).
+const AUDIT_FILTER_WHERE: &str = "($1::text IS NULL OR a.action = $1) \
+    AND ($2::text[] IS NULL OR a.action = ANY($2)) \
+    AND ($3::text IS NULL OR a.target_type = $3) \
+    AND ($4::text IS NULL OR a.target_id = $4) \
+    AND ($5::uuid IS NULL OR a.admin_user_id = $5) \
+    AND ($6::date IS NULL OR a.created_at >= ($6::date AT TIME ZONE 'Asia/Dhaka')) \
+    AND ($7::date IS NULL OR a.created_at < (($7::date + 1) AT TIME ZONE 'Asia/Dhaka'))";
+
+/// The whole-log summary: one GROUP BY read for
+/// actions and one for target types, assembled
+/// against the registry (zero-filled, registry
+/// order). Unregistered actions present in the log
+/// count toward `total` but appear in neither list —
+/// the notifications by-kind rule — so a registry
+/// drift is visible as `total` exceeding the sum of
+/// `by_action`.
+async fn audit_summary(pool: &PgPool) -> Result<AdminAuditSummary, ApiError> {
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admin_audit_log")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| ApiError::internal("count admin audit log for summary", e))?;
+
+    let action_rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT action, COUNT(*) FROM admin_audit_log GROUP BY action",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("count admin audit log by action", e))?;
+    let count_of = |action: &str| -> i64 {
+        action_rows
+            .iter()
+            .find(|(name, _)| name == action)
+            .map(|(_, count)| *count)
+            .unwrap_or(0)
+    };
+
+    let by_action: Vec<AdminAuditActionCount> = domain::AUDIT_ACTIONS
+        .iter()
+        .map(|info| AdminAuditActionCount {
+            action: info.value.to_string(),
+            family: info.family.to_string(),
+            label_bn: info.label_bn.to_string(),
+            label_en: info.label_en.to_string(),
+            legacy: info.legacy,
+            total: count_of(info.value),
+        })
+        .collect();
+    let by_family: Vec<AdminAuditFamilyCount> = domain::AUDIT_ACTION_FAMILIES
+        .iter()
+        .map(|(family, label_bn, label_en)| AdminAuditFamilyCount {
+            family: family.to_string(),
+            label_bn: label_bn.to_string(),
+            label_en: label_en.to_string(),
+            total: by_action
+                .iter()
+                .filter(|entry| entry.family == *family)
+                .map(|entry| entry.total)
+                .sum(),
+        })
+        .collect();
+
+    let target_rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT target_type, COUNT(*) FROM admin_audit_log \
+         GROUP BY target_type ORDER BY COUNT(*) DESC, target_type ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::internal("count admin audit log by target type", e))?;
+    let by_target_type = target_rows
+        .into_iter()
+        .map(|(target_type, total)| AdminAuditTargetTypeCount { target_type, total })
+        .collect();
+
+    Ok(AdminAuditSummary {
+        total,
+        by_family,
+        by_action,
+        by_target_type,
+    })
+}
+
+/// Read the audit log, newest first (or oldest first
+/// under `sort=oldest`), filtered by the validated
+/// filters. The detail column comes back as text and
+/// is parsed here (see [`record_admin_action`] for
+/// why), then masked for this viewer (see the module
+/// doc). The users join is a LEFT JOIN and the count
+/// carries no join at all: both now describe the same
+/// row set, so `total` can never promise rows the
+/// pages cannot show.
 pub async fn list_audit_log(
     pool: &PgPool,
-    action: Option<&str>,
+    filters: &AdminAuditFilters,
     page: Option<i64>,
     limit: Option<i64>,
 ) -> Result<AdminAuditList, ApiError> {
     let (page, limit) = clamp_pagination(page, limit);
     let offset = (page - 1) * limit;
-    let action = action.map(str::trim).filter(|s| !s.is_empty());
 
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM admin_audit_log \
-         WHERE ($1::text IS NULL OR action = $1)",
-    )
-    .bind(action)
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM admin_audit_log a WHERE {AUDIT_FILTER_WHERE}"
+    ))
+    .bind(filters.action.clone())
+    .bind(filters.family_actions.clone())
+    .bind(filters.target_type.clone())
+    .bind(filters.target_id.clone())
+    .bind(filters.admin_id)
+    .bind(filters.from)
+    .bind(filters.to)
     .fetch_one(pool)
     .await
     .map_err(|e| ApiError::internal("count admin audit log", e))?;
 
-    let rows: Vec<AuditRow> = sqlx::query_as(
+    let rows: Vec<AuditRow> = sqlx::query_as(&format!(
         "SELECT a.id, a.admin_user_id, u.phone AS admin_phone, a.action, \
          a.target_type, a.target_id, a.detail::text AS detail, a.created_at \
          FROM admin_audit_log a \
-         JOIN users u ON u.id = a.admin_user_id \
-         WHERE ($1::text IS NULL OR a.action = $1) \
-         ORDER BY a.created_at DESC, a.id DESC LIMIT $2 OFFSET $3",
-    )
-    .bind(action)
+         LEFT JOIN users u ON u.id = a.admin_user_id \
+         WHERE {AUDIT_FILTER_WHERE} \
+         ORDER BY {} LIMIT $8 OFFSET $9",
+        audit_order_by(filters.sort)
+    ))
+    .bind(filters.action.clone())
+    .bind(filters.family_actions.clone())
+    .bind(filters.target_type.clone())
+    .bind(filters.target_id.clone())
+    .bind(filters.admin_id)
+    .bind(filters.from)
+    .bind(filters.to)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
     .await
     .map_err(|e| ApiError::internal("list admin audit log", e))?;
 
-    let items = rows
-        .into_iter()
-        .map(|row| AdminAuditEntry {
-            id: row.id,
-            admin_user_id: row.admin_user_id,
-            admin_phone_masked: mask_phone(&row.admin_phone),
-            action: row.action,
-            target_type: row.target_type,
-            target_id: row.target_id,
-            detail: row
-                .detail
-                .and_then(|text| serde_json::from_str(&text).ok()),
-            created_at: row.created_at,
-        })
-        .collect();
+    let summary = audit_summary(pool).await?;
 
     Ok(AdminAuditList {
-        items,
+        items: rows
+            .into_iter()
+            .map(|row| entry_from_row(row, true))
+            .collect(),
         total,
         page,
         limit,
+        summary,
     })
 }
 
 /// The audit history of ONE target (admin payouts remake:
 /// the payout detail shows every recorded decision on that
-/// payout). Newest first, at most `limit` entries. The
-/// masking and detail parsing are the shared read path's —
-/// this reader exists so no other module re-implements them.
+/// payout). Newest first, at most `limit` entries (clamped
+/// to the shared 1..=100 page bound). The masking and
+/// detail parsing are the shared read path's — this reader
+/// exists so no other module re-implements them. Entries
+/// here are NOT detail-masked: each embedding surface
+/// shows this history under its own display rules.
 pub async fn list_audit_for_target(
     pool: &PgPool,
     target_type: &str,
     target_id: &str,
     limit: i64,
 ) -> Result<Vec<AdminAuditEntry>, ApiError> {
+    let limit = limit.clamp(1, 100);
     let rows: Vec<AuditRow> = sqlx::query_as(
         "SELECT a.id, a.admin_user_id, u.phone AS admin_phone, a.action, \
          a.target_type, a.target_id, a.detail::text AS detail, a.created_at \
@@ -403,18 +899,7 @@ pub async fn list_audit_for_target(
 
     Ok(rows
         .into_iter()
-        .map(|row| AdminAuditEntry {
-            id: row.id,
-            admin_user_id: row.admin_user_id,
-            admin_phone_masked: mask_phone(&row.admin_phone),
-            action: row.action,
-            target_type: row.target_type,
-            target_id: row.target_id,
-            detail: row
-                .detail
-                .and_then(|text| serde_json::from_str(&text).ok()),
-            created_at: row.created_at,
-        })
+        .map(|row| entry_from_row(row, false))
         .collect())
 }
 
@@ -424,12 +909,37 @@ pub async fn list_audit_for_target(
 
 #[derive(Deserialize)]
 pub struct AdminAuditQuery {
-    pub page: Option<i64>,
-    /// Page size; `per_page` is accepted as an alias of the
-    /// codebase-wide `limit` parameter.
-    pub limit: Option<i64>,
-    pub per_page: Option<i64>,
+    /// Every value arrives as a string and is parsed
+    /// in the handler, so a malformed page/limit is
+    /// the standard JSON 400, never a plain-text
+    /// extractor rejection (the notifications canon).
+    pub page: Option<String>,
+    /// Page size; `per_page` is accepted as an alias of
+    /// the codebase-wide `limit` parameter and wins
+    /// when both are sent (the pre-remake precedence).
+    pub limit: Option<String>,
+    pub per_page: Option<String>,
     pub action: Option<String>,
+    pub family: Option<String>,
+    pub target_type: Option<String>,
+    pub target_id: Option<String>,
+    pub admin_id: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub sort: Option<String>,
+}
+
+/// Parse one pagination parameter as a number in the
+/// handler, so a malformed value is a JSON 400 (the
+/// canon), not an extractor's plain-text rejection.
+fn parse_audit_page_param(raw: Option<&str>, name: &str) -> Result<Option<i64>, ApiError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(value) => value
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| ApiError::bad_request(format!("{name} must be a number"))),
+    }
 }
 
 pub async fn list_audit_log_handler(
@@ -439,8 +949,10 @@ pub async fn list_audit_log_handler(
 ) -> Result<Json<AdminAuditList>, ApiError> {
     require_admin(&state, &user).await?;
     let pool = state.require_pool()?;
-    let limit = query.per_page.or(query.limit);
-    Ok(Json(
-        list_audit_log(pool, query.action.as_deref(), query.page, limit).await?,
-    ))
+    let filters = admin_audit_filters(&query)?;
+    let page = parse_audit_page_param(query.page.as_deref(), "page")?;
+    let per_page = parse_audit_page_param(query.per_page.as_deref(), "per_page")?;
+    let limit = parse_audit_page_param(query.limit.as_deref(), "limit")?;
+    let limit = per_page.or(limit);
+    Ok(Json(list_audit_log(pool, &filters, page, limit).await?))
 }
