@@ -97,7 +97,13 @@ async fn call(
     let parsed = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).expect("response is JSON")
+        match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(error) => panic!(
+                "response is JSON ({error}); status {status}; body: {}",
+                String::from_utf8_lossy(&bytes)
+            ),
+        }
     };
     (status, parsed)
 }
@@ -162,7 +168,13 @@ async fn call_multipart(
     let parsed = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).expect("response is JSON")
+        match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(error) => panic!(
+                "response is JSON ({error}); status {status}; body: {}",
+                String::from_utf8_lossy(&bytes)
+            ),
+        }
     };
     (status, parsed)
 }
