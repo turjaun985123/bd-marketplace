@@ -236,7 +236,10 @@ async fn adminflashsalese_detail_visibility_and_admission() {
     // Fixture states the API has no test-facing writer for:
     // the takedown flag and the store suspension, set by SQL
     // (the same way the admin promotion is).
-    sqlx::query("UPDATE products SET admin_hidden_at = now() WHERE id = $1::uuid")
+    sqlx::query(
+        "UPDATE products SET admin_hidden_at = now(), \
+         admin_hidden_reason = 'fixture takedown' WHERE id = $1::uuid",
+    )
         .bind(&hidden)
         .execute(&pool)
         .await
