@@ -9583,11 +9583,28 @@ export type QuestionSort = "newest" | "answered";
  * the API's domain rules; the editor builds it from the
  * per-type forms. Scheduling windows are RFC 3339.
  */
+/**
+ * One section's visual style (Wave 62) — a sibling of
+ * `config`, validated by the API's domain rules: colours
+ * are `#RRGGBB` hex, `align` and `padding` come from the
+ * catalogue's closed vocabularies. Every field optional;
+ * a section with no style (or an empty one) renders
+ * exactly as it did before Wave 62, and the field is
+ * absent from the document entirely.
+ */
+export interface SectionStyle {
+  background_color?: string;
+  text_color?: string;
+  align?: string;
+  padding?: string;
+}
+
 export interface LayoutSection {
   id: string;
   type: string;
   enabled: boolean;
   config: Record<string, unknown>;
+  style?: SectionStyle | null;
   starts_at?: string | null;
   ends_at?: string | null;
 }
@@ -9639,6 +9656,20 @@ export interface LayoutCatalogue {
   rail_sources: string[];
   /** The category-grid modes the config form offers. */
   category_grid_modes: string[];
+  /** The style alignment vocabulary (Wave 62). */
+  style_aligns: string[];
+  /** The style padding-scale vocabulary (Wave 62). */
+  style_paddings: string[];
+  /** The curated per-section style presets (Wave 62). */
+  style_presets: LayoutStylePreset[];
+}
+
+/** One curated per-section style preset (Wave 62). */
+export interface LayoutStylePreset {
+  key: string;
+  label_en: string;
+  label_bn: string;
+  style: SectionStyle;
 }
 
 /** The hero's resolved data (branding fallbacks applied). */
@@ -9681,6 +9712,20 @@ export interface LayoutFaqItem {
   answer: string;
 }
 
+/** One quote of a resolved testimonials section (Wave 62). */
+export interface LayoutTestimonial {
+  quote: string;
+  author?: string;
+  role?: string;
+}
+
+/** One image of a resolved gallery section (Wave 62). */
+export interface LayoutGalleryItem {
+  image_url: string;
+  caption?: string;
+  link_url?: string;
+}
+
 /**
  * One RESOLVED section of the public render model:
  * identity + config plus exactly one payload family,
@@ -9692,6 +9737,7 @@ export interface ResolvedSection {
   id: string;
   type: string;
   config: Record<string, unknown>;
+  style?: SectionStyle | null;
   hero?: HeroData;
   products?: Product[];
   total_products?: number;
@@ -9700,6 +9746,8 @@ export interface ResolvedSection {
   categories?: LayoutCategoryTile[];
   store_info?: LayoutStoreInfo;
   faq_items?: LayoutFaqItem[];
+  testimonials?: LayoutTestimonial[];
+  gallery_items?: LayoutGalleryItem[];
 }
 
 /** GET /v1/stores/{slug}/layout — the public render model. */

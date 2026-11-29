@@ -184,7 +184,10 @@ async fn wave58_catalogue_and_presets() {
     assert_eq!(catalogue["version"], json!(1));
     assert_eq!(catalogue["max_sections"], json!(20));
     let types = catalogue["types"].as_array().expect("types array");
-    assert_eq!(types.len(), 9);
+    // Wave 62: the catalogue grew by four types
+    // (announcement_bar, testimonials, gallery,
+    // video_banner), appended in picker order.
+    assert_eq!(types.len(), 13);
     let type_names: Vec<&str> = types
         .iter()
         .map(|meta| meta["section_type"].as_str().expect("type name"))
@@ -201,6 +204,10 @@ async fn wave58_catalogue_and_presets() {
             "image_banner",
             "store_info",
             "faq",
+            "announcement_bar",
+            "testimonials",
+            "gallery",
+            "video_banner",
         ]
     );
     for meta in types {
@@ -217,12 +224,17 @@ async fn wave58_catalogue_and_presets() {
     );
     assert_eq!(catalogue["category_grid_modes"], json!(["taxonomy", "labels"]));
     let presets = catalogue["presets"].as_array().expect("presets array");
-    assert_eq!(presets.len(), 3);
+    // Wave 62: two styled presets joined (showcase,
+    // campaign).
+    assert_eq!(presets.len(), 5);
     let preset_keys: Vec<&str> = presets
         .iter()
         .map(|preset| preset["key"].as_str().expect("preset key"))
         .collect();
-    assert_eq!(preset_keys, vec!["default", "minimal", "merchandising"]);
+    assert_eq!(
+        preset_keys,
+        vec!["default", "minimal", "merchandising", "showcase", "campaign"]
+    );
     let minimal = &presets[1];
     assert_eq!(
         minimal["sections"].as_array().expect("preset sections").len(),

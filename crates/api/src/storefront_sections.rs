@@ -130,6 +130,13 @@ pub struct LayoutSectionWire {
     pub enabled: bool,
     #[serde(default)]
     pub config: serde_json::Value,
+    /// The section's style (Wave 62): a plain data object
+    /// (hex colours + closed vocabularies), so it crosses
+    /// the wire as-is — no timestamp translation like the
+    /// window needs. Absent when unset, so a Wave 58
+    /// client document is unchanged on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<domain::SectionStyle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starts_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,6 +197,23 @@ pub struct LayoutCatalogueView {
     pub rail_sources: Vec<String>,
     /// The category-grid modes, same reasoning.
     pub category_grid_modes: Vec<String>,
+    /// The style alignments (Wave 62), same reasoning.
+    pub style_aligns: Vec<String>,
+    /// The style paddings (Wave 62), same reasoning.
+    pub style_paddings: Vec<String>,
+    /// The curated per-section style presets (Wave 62):
+    /// one-tap style bundles for the style form.
+    pub style_presets: Vec<SectionStylePresetWire>,
+}
+
+/// One per-section style preset in the catalogue
+/// (Wave 62): the domain bundle in wire form.
+#[derive(Debug, Serialize)]
+pub struct SectionStylePresetWire {
+    pub key: String,
+    pub label_en: String,
+    pub label_bn: String,
+    pub style: domain::SectionStyle,
 }
 
 /// The hero's resolved data: the section's own fields
@@ -260,6 +284,13 @@ pub struct ResolvedSection {
     #[serde(rename = "type")]
     pub section_type: String,
     pub config: serde_json::Value,
+    /// The section's validated style (Wave 62), carried
+    /// on every resolved section regardless of type — the
+    /// renderer applies it through one wrapper. Absent
+    /// for unstyled sections, so an untouched store's
+    /// payload is byte-identical to its Wave 58 form.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<domain::SectionStyle>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hero: Option<HeroData>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -276,6 +307,10 @@ pub struct ResolvedSection {
     pub store_info: Option<StoreInfoData>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub faq_items: Option<Vec<domain::FaqItem>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub testimonials: Option<Vec<domain::TestimonialItem>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gallery_items: Option<Vec<domain::GalleryItem>>,
 }
 
 /// The public layout response: the store's effective
@@ -332,6 +367,7 @@ fn wire_to_domain_section(wire: &LayoutSectionWire) -> StorefrontSection {
         section_type: wire.section_type.clone(),
         enabled: wire.enabled,
         config: wire.config.clone(),
+        style: wire.style.clone(),
         starts_at: wire.starts_at.map(|moment| moment.timestamp()),
         ends_at: wire.ends_at.map(|moment| moment.timestamp()),
     }
@@ -343,6 +379,7 @@ fn domain_to_wire_section(section: &StorefrontSection) -> LayoutSectionWire {
         section_type: section.section_type.clone(),
         enabled: section.enabled,
         config: section.config.clone(),
+        style: section.style.clone(),
         starts_at: section
             .starts_at
             .and_then(|unix| DateTime::from_timestamp(unix, 0)),
@@ -706,6 +743,7 @@ async fn resolve_section(
         id: section.id.clone(),
         section_type: section.section_type.clone(),
         config: section.config.clone(),
+        style: section.style.clone(),
         hero: None,
         products: None,
         total_products: None,
@@ -714,6 +752,8 @@ async fn resolve_section(
         categories: None,
         store_info: None,
         faq_items: None,
+        testimonials: None,
+        gallery_items: None,
     };
     match section.section_type.as_str() {
         domain::SECTION_TYPE_HERO => {
@@ -891,6 +931,45 @@ async fn resolve_section(
             }
             resolved.faq_items = Some(items);
         }
+        domain::SECTION_TYPE_ANNOUNCEMENT_BAR => {
+            // The payload IS the config (text + optional
+            // link, validated on write). A bar whose text
+            // somehow reads blank drops, like every
+            // content-empty section.
+            if config_str(&section.config, "text").unwrap_or("").trim().is_empty() {
+                return Ok(None);
+            }
+        }
+        domain::SECTION_TYPE_TESTIMONIALS => {
+            let items: Vec<domain::TestimonialItem> = section
+                .config
+                .get("items")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or_default();
+            if items.is_empty() {
+                return Ok(None);
+            }
+            resolved.testimonials = Some(items);
+        }
+        domain::SECTION_TYPE_GALLERY => {
+            let items: Vec<domain::GalleryItem> = section
+                .config
+                .get("items")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or_default();
+            if items.is_empty() {
+                return Ok(None);
+            }
+            resolved.gallery_items = Some(items);
+        }
+        domain::SECTION_TYPE_VIDEO_BANNER => {
+            // The payload IS the config (video + poster +
+            // caption, validated on write); a banner with
+            // no video drops.
+            if config_str(&section.config, "video_url").unwrap_or("").trim().is_empty() {
+                return Ok(None);
+            }
+        }
         _ => {
             // An unknown (future) section type: preserved
             // in the document, skipped at render — the
@@ -1052,6 +1131,12 @@ pub async fn seller_layout_catalogue_handler(
                 domain::LAYOUT_PRESET_MERCHANDISING => {
                     ("Merchandising", "মার্চেন্ডাইজিং — বিক্রি সামনে")
                 }
+                domain::LAYOUT_PRESET_SHOWCASE => {
+                    ("Showcase", "শোকেস — স্টাইলসহ সাজানো")
+                }
+                domain::LAYOUT_PRESET_CAMPAIGN => {
+                    ("Campaign", "ক্যাম্পেইন — অফারের সাজ")
+                }
                 _ => ("Platform default", "প্ল্যাটফর্ম ডিফল্ট"),
             };
             Some(LayoutPresetWire {
@@ -1074,6 +1159,23 @@ pub async fn seller_layout_catalogue_handler(
         category_grid_modes: domain::CATEGORY_GRID_MODES
             .iter()
             .map(|mode| (*mode).to_string())
+            .collect(),
+        style_aligns: domain::SECTION_ALIGNS
+            .iter()
+            .map(|align| (*align).to_string())
+            .collect(),
+        style_paddings: domain::SECTION_PADDINGS
+            .iter()
+            .map(|padding| (*padding).to_string())
+            .collect(),
+        style_presets: domain::storefront_style_presets()
+            .into_iter()
+            .map(|preset| SectionStylePresetWire {
+                key: preset.key.to_string(),
+                label_en: preset.label_en.to_string(),
+                label_bn: preset.label_bn.to_string(),
+                style: preset.style,
+            })
             .collect(),
     }))
 }
@@ -1204,4 +1306,142 @@ pub async fn seller_layout_stats_handler(
         window_days: STOREFRONT_STATS_WINDOW_DAYS,
         sections,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Tests — the wire shape of a style (Wave 62)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A domain section with the given style.
+    fn domain_section(style: Option<domain::SectionStyle>) -> StorefrontSection {
+        StorefrontSection {
+            id: "note".to_string(),
+            section_type: domain::SECTION_TYPE_RICH_TEXT.to_string(),
+            enabled: true,
+            config: serde_json::json!({ "body": "Hello" }),
+            style,
+            starts_at: None,
+            ends_at: None,
+        }
+    }
+
+    /// A fully populated style.
+    fn full_style() -> domain::SectionStyle {
+        domain::SectionStyle {
+            background_color: Some("#E8F5E9".to_string()),
+            text_color: Some("#1A1A1A".to_string()),
+            align: Some(domain::SECTION_ALIGN_CENTER.to_string()),
+            padding: Some(domain::SECTION_PADDING_LARGE.to_string()),
+        }
+    }
+
+    #[test]
+    fn wave62_wire_round_trip_carries_the_style() {
+        let wire = domain_to_wire_section(&domain_section(Some(full_style())));
+        let back = wire_to_domain_section(&wire);
+        assert_eq!(back.style, Some(full_style()));
+        assert_eq!(back.id, "note");
+        assert_eq!(back.config, serde_json::json!({ "body": "Hello" }));
+    }
+
+    #[test]
+    fn wave62_unstyled_section_serialises_without_a_style_key() {
+        // The byte-equivalence law at the wire: a section
+        // with no style must not gain a key — not null,
+        // not an empty object.
+        let wire = domain_to_wire_section(&domain_section(None));
+        let value = serde_json::to_value(&wire).expect("wire serialises");
+        assert!(
+            value.get("style").is_none(),
+            "no style key on the wire: {value}"
+        );
+        let back = wire_to_domain_section(&wire);
+        assert_eq!(back.style, None);
+    }
+
+    #[test]
+    fn wave62_styled_section_serialises_its_set_fields_only() {
+        let style = domain::SectionStyle {
+            align: Some(domain::SECTION_ALIGN_RIGHT.to_string()),
+            ..domain::SectionStyle::default()
+        };
+        let wire = domain_to_wire_section(&domain_section(Some(style)));
+        let value = serde_json::to_value(&wire).expect("wire serialises");
+        assert_eq!(value["style"], serde_json::json!({ "align": "right" }));
+    }
+
+    #[test]
+    fn wave62_wire_style_null_and_absent_both_mean_unstyled() {
+        let absent: LayoutSectionWire = serde_json::from_value(serde_json::json!({
+            "id": "note",
+            "type": "rich_text",
+            "config": { "body": "Hello" }
+        }))
+        .expect("absent style deserialises");
+        assert_eq!(absent.style, None);
+        let null_style: LayoutSectionWire = serde_json::from_value(serde_json::json!({
+            "id": "note",
+            "type": "rich_text",
+            "config": { "body": "Hello" },
+            "style": null
+        }))
+        .expect("null style deserialises");
+        assert_eq!(null_style.style, None);
+    }
+
+    #[test]
+    fn wave62_resolved_section_style_key_follows_the_style() {
+        let mut resolved = ResolvedSection {
+            id: "note".to_string(),
+            section_type: domain::SECTION_TYPE_RICH_TEXT.to_string(),
+            config: serde_json::json!({ "body": "Hello" }),
+            style: None,
+            hero: None,
+            products: None,
+            total_products: None,
+            collections: None,
+            collection: None,
+            categories: None,
+            store_info: None,
+            faq_items: None,
+            testimonials: None,
+            gallery_items: None,
+        };
+        let value = serde_json::to_value(&resolved).expect("resolved serialises");
+        assert!(
+            value.get("style").is_none(),
+            "unstyled resolved section has no style key: {value}"
+        );
+        resolved.style = Some(full_style());
+        let value = serde_json::to_value(&resolved).expect("resolved serialises");
+        assert_eq!(value["style"]["background_color"], "#E8F5E9");
+        assert_eq!(value["style"]["align"], "center");
+    }
+
+    #[test]
+    fn wave62_catalogue_style_presets_carry_valid_styles() {
+        // Every bundle the catalogue offers must pass the
+        // validator the save path runs — a preset the API
+        // itself would refuse is a broken promise.
+        let presets = domain::storefront_style_presets();
+        assert_eq!(presets.len(), 3, "three curated style presets");
+        let mut keys = std::collections::HashSet::new();
+        for preset in &presets {
+            assert!(keys.insert(preset.key), "preset keys are unique");
+            assert!(!preset.label_en.is_empty());
+            assert!(!preset.label_bn.is_empty());
+            let validated = domain::validate_section_style(&preset.style)
+                .expect("preset style validates");
+            assert_eq!(
+                validated,
+                Some(preset.style.clone()),
+                "preset {} survives validation unchanged",
+                preset.key
+            );
+        }
+    }
 }

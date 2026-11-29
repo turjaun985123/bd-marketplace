@@ -4241,7 +4241,12 @@ pub fn validate_theme_key(key: &str) -> Result<&str, &'static str> {
 /// seller typed it (`#ff5722` and `#FF5722` are the same brand).
 pub fn validate_hex_color(raw: &str) -> Result<String, &'static str> {
     let hex = raw.strip_prefix('#').unwrap_or("");
-    if raw.len() == 7 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    // The hex.len() check matters (Wave 62): without it a
+    // 7-digit string with no '#' at all passed, because
+    // the prefix strip yielded an empty str whose chars
+    // vacuously satisfy all(). The rule is exactly
+    // #RRGGBB — six hex digits after a real '#'.
+    if raw.len() == 7 && hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
         Ok(raw.to_uppercase())
     } else {
         Err("brand_color must be a hex colour like #FF5722")
@@ -9646,10 +9651,36 @@ pub const SECTION_TYPE_STORE_INFO: &str = "store_info";
 /// payment and returns answers a buyer reads before
 /// asking.
 pub const SECTION_TYPE_FAQ: &str = "faq";
+/// Section type (Wave 62): one line of the seller's own
+/// announcement text, positionable like any other section
+/// and rendered above the identity frame with the heroes.
+/// Unlike the hero's announcement — which is the store's
+/// branding field, edited on the branding page — this
+/// bar's text lives in the section's own config, so a
+/// seller can run a campaign line for a scheduled window
+/// without touching their permanent announcement.
+pub const SECTION_TYPE_ANNOUNCEMENT_BAR: &str = "announcement_bar";
+/// Section type (Wave 62): buyer quotes the seller
+/// collects — a quote, a name, an optional place/role.
+/// Plain text only, like every seller string on the
+/// storefront; the renderer never emits review markup
+/// for them (they are the seller's words, not verified
+/// platform reviews).
+pub const SECTION_TYPE_TESTIMONIALS: &str = "testimonials";
+/// Section type (Wave 62): a grid of the seller's own
+/// images, each with an optional caption and link — a
+/// lookbook, a workshop tour, a size chart wall.
+pub const SECTION_TYPE_GALLERY: &str = "gallery";
+/// Section type (Wave 62): one video with an optional
+/// poster image and caption — a product film or a store
+/// story. The video file itself is hosted by the seller
+/// (an http(s) URL or a /media path); the platform does
+/// not take video uploads.
+pub const SECTION_TYPE_VIDEO_BANNER: &str = "video_banner";
 
 /// Every section type this build knows, in the order the
 /// editor's add-section picker lists them.
-pub const STOREFRONT_SECTION_TYPES: [&str; 9] = [
+pub const STOREFRONT_SECTION_TYPES: [&str; 13] = [
     SECTION_TYPE_HERO,
     SECTION_TYPE_RICH_TEXT,
     SECTION_TYPE_PRODUCT_RAIL,
@@ -9659,6 +9690,53 @@ pub const STOREFRONT_SECTION_TYPES: [&str; 9] = [
     SECTION_TYPE_IMAGE_BANNER,
     SECTION_TYPE_STORE_INFO,
     SECTION_TYPE_FAQ,
+    SECTION_TYPE_ANNOUNCEMENT_BAR,
+    SECTION_TYPE_TESTIMONIALS,
+    SECTION_TYPE_GALLERY,
+    SECTION_TYPE_VIDEO_BANNER,
+];
+
+/// Section style alignment (Wave 62): the section's text
+/// hugs the start edge — the historical rendering, and
+/// the default when a style names no alignment.
+pub const SECTION_ALIGN_LEFT: &str = "left";
+/// Section style alignment (Wave 62): the section's text
+/// is centred.
+pub const SECTION_ALIGN_CENTER: &str = "center";
+/// Section style alignment (Wave 62): the section's text
+/// hugs the end edge.
+pub const SECTION_ALIGN_RIGHT: &str = "right";
+
+/// Every section style alignment, in picker order. A
+/// closed vocabulary, like the rail sources: the value
+/// is validated here and mapped to a static rendering by
+/// the web app — it is never interpolated into a class
+/// name or a stylesheet.
+pub const SECTION_ALIGNS: [&str; 3] = [
+    SECTION_ALIGN_LEFT,
+    SECTION_ALIGN_CENTER,
+    SECTION_ALIGN_RIGHT,
+];
+
+/// Section style padding (Wave 62): no extra breathing
+/// room — the section keeps exactly its own spacing.
+pub const SECTION_PADDING_NONE: &str = "none";
+/// Section style padding (Wave 62): a thin band.
+pub const SECTION_PADDING_SMALL: &str = "small";
+/// Section style padding (Wave 62): a comfortable band.
+pub const SECTION_PADDING_MEDIUM: &str = "medium";
+/// Section style padding (Wave 62): a roomy band.
+pub const SECTION_PADDING_LARGE: &str = "large";
+
+/// Every section style padding, in picker order. The web
+/// renderer maps each key to a fixed padding literal from
+/// the design-token spacing scale; the key itself never
+/// reaches CSS.
+pub const SECTION_PADDINGS: [&str; 4] = [
+    SECTION_PADDING_NONE,
+    SECTION_PADDING_SMALL,
+    SECTION_PADDING_MEDIUM,
+    SECTION_PADDING_LARGE,
 ];
 
 /// Product-rail source: the store's newest products.
@@ -9736,12 +9814,96 @@ pub const MAX_FAQ_ANSWER_CHARS: usize = 1_000;
 /// Longest section id, in characters (ids are the
 /// seller-facing handle the analytics events key on).
 pub const MAX_SECTION_ID_CHARS: usize = 40;
+/// Longest announcement-bar text, in Unicode characters
+/// (Wave 62) — a bar is one line, read at a glance.
+pub const MAX_SECTION_ANNOUNCEMENT_CHARS: usize = 200;
+/// The most quotes in one testimonials section (Wave 62).
+pub const MAX_TESTIMONIALS: usize = 6;
+/// Longest testimonial quote, in Unicode characters.
+pub const MAX_TESTIMONIAL_QUOTE_CHARS: usize = 500;
+/// Longest testimonial name / role, in Unicode
+/// characters.
+pub const MAX_TESTIMONIAL_NAME_CHARS: usize = 80;
+/// The most images in one gallery section (Wave 62).
+pub const MAX_GALLERY_ITEMS: usize = 8;
+/// Longest video URL, in characters (Wave 62) — the
+/// external-image rule's cap: signed CDN video URLs are
+/// long, and 500 (the link cap) would refuse real ones.
+pub const MAX_SECTION_VIDEO_URL_CHARS: usize = 2_048;
 
 /// One question/answer pair of an FAQ section.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FaqItem {
     pub question: String,
     pub answer: String,
+}
+
+/// One buyer quote of a testimonials section (Wave 62).
+/// `author` and `role` are optional — a quote may run
+/// unsigned — and are omitted from the stored document
+/// when blank, like every optional section text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestimonialItem {
+    pub quote: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+/// One image of a gallery section (Wave 62). The image
+/// is required; the caption and the click-through link
+/// are optional.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GalleryItem {
+    pub image_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_url: Option<String>,
+}
+
+/// A section's own styling (Wave 62 — the theme editor
+/// v2 style object). Every field is optional; a section
+/// with no style, or a style whose fields are all unset,
+/// renders exactly as the Wave 58 storefront rendered it
+/// — styling is strictly additive, which is what keeps
+/// untouched stores byte-equivalent.
+///
+/// The shape is deliberately a closed, validated form,
+/// never free CSS: colours are `#RRGGBB` hex (the Wave 18
+/// brand-colour rule, [`validate_hex_color`]) and the
+/// alignment / padding are closed vocabularies
+/// ([`SECTION_ALIGNS`] / [`SECTION_PADDINGS`]) the web
+/// renderer maps to static literals. A seller can paint
+/// a section; a seller can never inject a stylesheet,
+/// a class name, or a `url(...)` through one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SectionStyle {
+    /// Band background, `#RRGGBB` (stored uppercase).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<String>,
+    /// Text colour, `#RRGGBB` (stored uppercase).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
+    /// One of [`SECTION_ALIGNS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<String>,
+    /// One of [`SECTION_PADDINGS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<String>,
+}
+
+impl SectionStyle {
+    /// True when no field is set — the validator
+    /// normalises such a style away entirely, so a
+    /// stored document never carries an empty husk.
+    pub fn is_empty(&self) -> bool {
+        self.background_color.is_none()
+            && self.text_color.is_none()
+            && self.align.is_none()
+            && self.padding.is_none()
+    }
 }
 
 /// One section of a storefront layout. `config` is the
@@ -9761,6 +9923,16 @@ pub struct StorefrontSection {
     pub enabled: bool,
     #[serde(default)]
     pub config: serde_json::Value,
+    /// The section's own styling (Wave 62). A sibling of
+    /// `config`, not a key inside it: per-type config
+    /// normalisation rebuilds the config from the type's
+    /// own key list, which would silently strip a style
+    /// key on every save. Absent (the default) serialises
+    /// to NO key at all, so a document written before
+    /// Wave 62 — and every section of the default layout —
+    /// is byte-identical to its Wave 58 form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<SectionStyle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starts_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9938,6 +10110,177 @@ fn section_config_link_url(
         return Ok(None);
     }
     validate_banner_link(&raw).map(Some).map_err(str::to_string)
+}
+
+/// Validate one style colour (Wave 62): blank clears the
+/// field; anything else must pass the Wave 18 hex rule
+/// and is stored in its normalised (uppercase) form. The
+/// hex rule's own message names the brand colour, so the
+/// error is re-worded for the field actually at fault.
+fn section_style_color(raw: Option<&String>, label: &str) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    validate_hex_color(trimmed).map(Some).map_err(|_| {
+        format!(
+            "the {label} must be a hex colour like #FF5722 — \
+             {label} হেক্স রঙ হতে হবে, যেমন #FF5722"
+        )
+    })
+}
+
+/// Validate one style vocabulary field (Wave 62): blank
+/// clears the field; anything else must be a member of
+/// the closed list, exactly as spelled (the theme-key
+/// rule — vocabularies are case-sensitive).
+fn section_style_word(
+    raw: Option<&String>,
+    allowed: &[&str],
+    label: &str,
+) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if allowed.contains(&trimmed) {
+        Ok(Some(trimmed.to_string()))
+    } else {
+        Err(format!(
+            "the {label} must be one of: {} — {label} হতে হবে: {}",
+            allowed.join(", "),
+            allowed.join(", ")
+        ))
+    }
+}
+
+/// Validate + normalise a section style (Wave 62) for a
+/// KNOWN section type, returning the style to store —
+/// `None` when every field is unset or blank, so an
+/// emptied style disappears from the document instead of
+/// lingering as an empty object. Unknown section types
+/// never reach here: their style is a future build's
+/// shape and is carried verbatim, exactly like their
+/// config (the forward-tolerance rule).
+pub fn validate_section_style(
+    style: &SectionStyle,
+) -> Result<Option<SectionStyle>, String> {
+    let normalised = SectionStyle {
+        background_color: section_style_color(
+            style.background_color.as_ref(),
+            "background colour",
+        )?,
+        text_color: section_style_color(style.text_color.as_ref(), "text colour")?,
+        align: section_style_word(style.align.as_ref(), &SECTION_ALIGNS, "alignment")?,
+        padding: section_style_word(
+            style.padding.as_ref(),
+            &SECTION_PADDINGS,
+            "padding",
+        )?,
+    };
+    if normalised.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(normalised))
+    }
+}
+
+/// Validate a section video URL (Wave 62): the banner
+/// link rule's shape — a site path with a single leading
+/// `/` (a /media path names a platform-hosted file), or
+/// an absolute http(s) URL with a named host and no user
+/// information — at the external-image rule's length
+/// cap, because signed CDN video URLs outgrow the link
+/// rule's 500. The value is rendered into a <video>
+/// element's src, never fetched by the server, so the
+/// scheme whitelist plus the smuggling bans (backslash,
+/// protocol-relative, userinfo) are the defence — the
+/// same reasoning as [`validate_banner_link`], whose
+/// doc carries the details.
+pub fn validate_section_video_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "the video URL must not be empty — ভিডিওর URL খালি রাখা যাবে না".to_string(),
+        );
+    }
+    if trimmed.chars().count() > MAX_SECTION_VIDEO_URL_CHARS {
+        return Err(format!(
+            "the video URL is too long ({MAX_SECTION_VIDEO_URL_CHARS} characters at most) — \
+             ভিডিওর URL সর্বোচ্চ {MAX_SECTION_VIDEO_URL_CHARS} অক্ষরের হতে হবে"
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(
+            "the video URL must not contain spaces or control characters — \
+             ভিডিওর URL-এ স্পেস বা কন্ট্রোল অক্ষর থাকা যাবে না"
+                .to_string(),
+        );
+    }
+    if trimmed.contains('\\') {
+        return Err(
+            "the video URL must not contain backslashes — \
+             ভিডিওর URL-এ ব্যাকস্ল্যাশ থাকা যাবে না"
+                .to_string(),
+        );
+    }
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        if rest.starts_with('/') {
+            return Err(
+                "the video URL must be a site path or an http(s) URL — \
+                 ভিডিওর URL সাইটের পাথ অথবা http(s) URL হতে হবে"
+                    .to_string(),
+            );
+        }
+        return Ok(trimmed.to_string());
+    }
+    let lowered = trimmed.to_lowercase();
+    let authority = if let Some(rest) = lowered
+        .strip_prefix("https://")
+        .or_else(|| lowered.strip_prefix("http://"))
+    {
+        rest.split(['/', '?', '#']).next().unwrap_or("")
+    } else {
+        return Err(
+            "the video URL must be a site path (starting with /) or an http(s) URL — \
+             ভিডিওর URL সাইটের পাথ (/ দিয়ে শুরু) অথবা http(s) URL হতে হবে"
+                .to_string(),
+        );
+    };
+    if authority.is_empty() {
+        return Err(
+            "the video URL must name a host — ভিডিওর URL-এ হোস্ট থাকতে হবে".to_string(),
+        );
+    }
+    if authority.contains('@') {
+        return Err(
+            "the video URL must not contain user information — \
+             ভিডিওর URL-এ ব্যবহারকারীর তথ্য থাকা যাবে না"
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate + normalise one optional config video URL
+/// (Wave 62): absent or blank clears the field.
+fn section_config_video_url(
+    config: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let Some(raw) = section_config_str(config, key)? else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    validate_section_video_url(&raw).map(Some)
 }
 
 /// Validate + normalise a rail/shelf/grid limit: absent
@@ -10255,6 +10598,177 @@ fn validate_section_config(
                 serde_json::Value::Array(normalised_items),
             )]))
         }
+        SECTION_TYPE_ANNOUNCEMENT_BAR => {
+            // The bar's text is the section's own (Wave
+            // 62) — NOT the store's branding announcement,
+            // which keeps riding the hero. One line,
+            // required: a bar with nothing to say is not a
+            // bar.
+            let text = section_config_text(
+                config,
+                "text",
+                "announcement text",
+                MAX_SECTION_ANNOUNCEMENT_CHARS,
+            )?
+            .ok_or_else(|| {
+                "an announcement bar needs its text — \
+                 ঘোষণা বারে লেখা আবশ্যক"
+                    .to_string()
+            })?;
+            let link_url = section_config_link_url(config, "link_url")?;
+            let link_label = section_config_text(
+                config,
+                "link_label",
+                "link label",
+                MAX_SECTION_LINK_LABEL_CHARS,
+            )?;
+            Ok(normalised_config(vec![
+                ("text", serde_json::Value::String(text)),
+                ("link_url", json_text(link_url)),
+                ("link_label", json_text(link_label)),
+            ]))
+        }
+        SECTION_TYPE_TESTIMONIALS => {
+            let title =
+                section_config_text(config, "title", "title", MAX_SECTION_TITLE_CHARS)?;
+            let Some(items_value) = config.get("items") else {
+                return Err(
+                    "a testimonials section needs its quote list — \
+                     মতামত সেকশনে মতামতের তালিকা আবশ্যক"
+                        .to_string(),
+                );
+            };
+            let Some(items) = items_value.as_array() else {
+                return Err("config key 'items' must be a list".to_string());
+            };
+            if items.is_empty() || items.len() > MAX_TESTIMONIALS {
+                return Err(format!(
+                    "a testimonials section holds between 1 and {MAX_TESTIMONIALS} quotes — \
+                     মতামত সেকশনে ১ থেকে {MAX_TESTIMONIALS}টি মতামত রাখা যাবে"
+                ));
+            }
+            let mut normalised_items = Vec::with_capacity(items.len());
+            for (position, item) in items.iter().enumerate() {
+                let Some(quote_map) = item.as_object() else {
+                    return Err(format!(
+                        "testimonial {} must be an object",
+                        position + 1
+                    ));
+                };
+                let quote = section_config_text(
+                    quote_map,
+                    "quote",
+                    "quote",
+                    MAX_TESTIMONIAL_QUOTE_CHARS,
+                )?
+                .ok_or_else(|| {
+                    format!("testimonial {} needs a quote", position + 1)
+                })?;
+                let author = section_config_text(
+                    quote_map,
+                    "author",
+                    "author",
+                    MAX_TESTIMONIAL_NAME_CHARS,
+                )?;
+                let role = section_config_text(
+                    quote_map,
+                    "role",
+                    "role",
+                    MAX_TESTIMONIAL_NAME_CHARS,
+                )?;
+                let mut entry = serde_json::Map::new();
+                entry.insert("quote".to_string(), serde_json::Value::String(quote));
+                if let Some(author) = author {
+                    entry.insert("author".to_string(), serde_json::Value::String(author));
+                }
+                if let Some(role) = role {
+                    entry.insert("role".to_string(), serde_json::Value::String(role));
+                }
+                normalised_items.push(serde_json::Value::Object(entry));
+            }
+            Ok(normalised_config(vec![
+                ("title", json_text(title)),
+                ("items", serde_json::Value::Array(normalised_items)),
+            ]))
+        }
+        SECTION_TYPE_GALLERY => {
+            let title =
+                section_config_text(config, "title", "title", MAX_SECTION_TITLE_CHARS)?;
+            let Some(items_value) = config.get("items") else {
+                return Err(
+                    "a gallery section needs its image list — \
+                     গ্যালারি সেকশনে ছবির তালিকা আবশ্যক"
+                        .to_string(),
+                );
+            };
+            let Some(items) = items_value.as_array() else {
+                return Err("config key 'items' must be a list".to_string());
+            };
+            if items.is_empty() || items.len() > MAX_GALLERY_ITEMS {
+                return Err(format!(
+                    "a gallery section holds between 1 and {MAX_GALLERY_ITEMS} images — \
+                     গ্যালারি সেকশনে ১ থেকে {MAX_GALLERY_ITEMS}টি ছবি রাখা যাবে"
+                ));
+            }
+            let mut normalised_items = Vec::with_capacity(items.len());
+            for (position, item) in items.iter().enumerate() {
+                let Some(image_map) = item.as_object() else {
+                    return Err(format!("gallery item {} must be an object", position + 1));
+                };
+                let image_url =
+                    section_config_image_url(image_map, "image_url", "gallery image")?
+                        .ok_or_else(|| {
+                            format!("gallery item {} needs an image", position + 1)
+                        })?;
+                let caption = section_config_text(
+                    image_map,
+                    "caption",
+                    "caption",
+                    MAX_SECTION_CAPTION_CHARS,
+                )?;
+                let link_url = section_config_link_url(image_map, "link_url")?;
+                let mut entry = serde_json::Map::new();
+                entry.insert(
+                    "image_url".to_string(),
+                    serde_json::Value::String(image_url),
+                );
+                if let Some(caption) = caption {
+                    entry.insert("caption".to_string(), serde_json::Value::String(caption));
+                }
+                if let Some(link_url) = link_url {
+                    entry.insert("link_url".to_string(), serde_json::Value::String(link_url));
+                }
+                normalised_items.push(serde_json::Value::Object(entry));
+            }
+            Ok(normalised_config(vec![
+                ("title", json_text(title)),
+                ("items", serde_json::Value::Array(normalised_items)),
+            ]))
+        }
+        SECTION_TYPE_VIDEO_BANNER => {
+            let title =
+                section_config_text(config, "title", "title", MAX_SECTION_TITLE_CHARS)?;
+            let video_url = section_config_video_url(config, "video_url")?
+                .ok_or_else(|| {
+                    "a video banner needs a video URL — \
+                     ভিডিও ব্যানারে ভিডিওর URL আবশ্যক"
+                        .to_string()
+                })?;
+            let poster_url =
+                section_config_image_url(config, "poster_url", "video poster")?;
+            let caption = section_config_text(
+                config,
+                "caption",
+                "caption",
+                MAX_SECTION_CAPTION_CHARS,
+            )?;
+            Ok(normalised_config(vec![
+                ("title", json_text(title)),
+                ("video_url", serde_json::Value::String(video_url)),
+                ("poster_url", json_text(poster_url)),
+                ("caption", json_text(caption)),
+            ]))
+        }
         _ => Ok(serde_json::Value::Object(config.clone())),
     }
 }
@@ -10273,6 +10787,9 @@ fn validate_section_config(
 ///   must be non-empty (the shared window rule);
 /// - a KNOWN type's config passes its per-type
 ///   validation and is normalised to the type's own keys;
+/// - a section's style (Wave 62), when present, passes
+///   [`validate_section_style`] for a known type and is
+///   carried verbatim for an unknown one;
 /// - an UNKNOWN type is a future section: tolerated and
 ///   preserved verbatim (its config is not ours to judge)
 ///   as long as its type string is well-formed — a
@@ -10329,18 +10846,28 @@ pub fn validate_storefront_layout(
                 ))
             }
         };
-        let config = if is_known_section_type(&section.section_type) {
+        let known = is_known_section_type(&section.section_type);
+        let config = if known {
             validate_section_config(&section.section_type, &config_map)
                 .map_err(|message| format!("{prefix}: {message}"))?
         } else {
             // A future type: preserved verbatim.
             section.config.clone()
         };
+        // The style (Wave 62) follows the config's rule:
+        // validated + normalised for a known type,
+        // carried verbatim for a future one.
+        let style = match &section.style {
+            Some(style) if known => validate_section_style(style)
+                .map_err(|message| format!("{prefix}: {message}"))?,
+            other => other.cloned(),
+        };
         normalised_sections.push(StorefrontSection {
             id: section.id.trim().to_string(),
             section_type: section.section_type.clone(),
             enabled: section.enabled,
             config,
+            style,
             starts_at: section.starts_at,
             ends_at: section.ends_at,
         });
@@ -10372,9 +10899,21 @@ fn default_section(
         section_type: section_type.to_string(),
         enabled: true,
         config,
+        style: None,
         starts_at: None,
         ends_at: None,
     }
+}
+
+/// One preset section with a style attached (Wave 62) —
+/// the styled starting points the showcase / campaign
+/// presets are built from.
+fn styled_section(
+    mut section: StorefrontSection,
+    style: SectionStyle,
+) -> StorefrontSection {
+    section.style = Some(style);
+    section
 }
 
 /// The default layout's rail for one source, with the
@@ -10463,12 +11002,22 @@ pub const LAYOUT_PRESET_MINIMAL: &str = "minimal";
 /// rails and shelves ahead of the catalogue, an FAQ
 /// before the info blocks.
 pub const LAYOUT_PRESET_MERCHANDISING: &str = "merchandising";
+/// Layout preset (Wave 62): the showcase — a styled
+/// announcement bar up top, buyer words on a tinted band,
+/// the Wave 62 types and styles on display.
+pub const LAYOUT_PRESET_SHOWCASE: &str = "showcase";
+/// Layout preset (Wave 62): the campaign — a coloured
+/// announcement bar, a centred hero, a centred story band
+/// on a tint, then the offer rail and the catalogue.
+pub const LAYOUT_PRESET_CAMPAIGN: &str = "campaign";
 
 /// Every layout preset key, in picker order.
-pub const STOREFRONT_LAYOUT_PRESETS: [&str; 3] = [
+pub const STOREFRONT_LAYOUT_PRESETS: [&str; 5] = [
     LAYOUT_PRESET_DEFAULT,
     LAYOUT_PRESET_MINIMAL,
     LAYOUT_PRESET_MERCHANDISING,
+    LAYOUT_PRESET_SHOWCASE,
+    LAYOUT_PRESET_CAMPAIGN,
 ];
 
 /// Build one named layout preset (the editor's one-click
@@ -10556,8 +11105,211 @@ pub fn storefront_layout_preset(key: &str) -> Option<StorefrontLayout> {
                 ),
             ],
         }),
+        LAYOUT_PRESET_SHOWCASE => Some(StorefrontLayout {
+            version: STOREFRONT_LAYOUT_VERSION,
+            sections: vec![
+                styled_section(
+                    default_section(
+                        "announce",
+                        SECTION_TYPE_ANNOUNCEMENT_BAR,
+                        serde_json::json!({
+                            "text": "সারা দেশে ক্যাশ অন ডেলিভারি — Cash on delivery, all over Bangladesh",
+                        }),
+                    ),
+                    SectionStyle {
+                        background_color: Some("#1B5E20".to_string()),
+                        text_color: Some("#FFFFFF".to_string()),
+                        align: None,
+                        padding: Some(SECTION_PADDING_SMALL.to_string()),
+                    },
+                ),
+                default_section("hero", SECTION_TYPE_HERO, serde_json::json!({})),
+                default_rail(
+                    "rail-on-sale",
+                    RAIL_SOURCE_ON_SALE,
+                    "অফারে আছে — On sale at this store",
+                ),
+                styled_section(
+                    default_section(
+                        "buyer-words",
+                        SECTION_TYPE_TESTIMONIALS,
+                        serde_json::json!({
+                            "title": "ক্রেতারা যা বলছেন — What buyers say",
+                            "items": [
+                                {
+                                    "quote": "এখানে আপনার সেরা ক্রেতার আসল মতামতটি লিখুন — Replace this with a real quote from one of your buyers.",
+                                    "author": "ক্রেতার নাম — Buyer name",
+                                    "role": "ঢাকা — Dhaka",
+                                },
+                            ],
+                        }),
+                    ),
+                    SectionStyle {
+                        background_color: Some("#FFF8E1".to_string()),
+                        text_color: None,
+                        align: Some(SECTION_ALIGN_CENTER.to_string()),
+                        padding: Some(SECTION_PADDING_LARGE.to_string()),
+                    },
+                ),
+                default_section(
+                    "all-products",
+                    SECTION_TYPE_PRODUCT_GRID,
+                    serde_json::json!({}),
+                ),
+                default_section(
+                    "faq",
+                    SECTION_TYPE_FAQ,
+                    serde_json::json!({
+                        "items": [
+                            {
+                                "question": "ডেলিভারি পেতে কতদিন লাগবে?",
+                                "answer": "ঢাকার ভিতরে ১–২ দিন, ঢাকার বাইরে ৩–৫ দিন।",
+                            },
+                        ],
+                    }),
+                ),
+                default_section(
+                    "store-info",
+                    SECTION_TYPE_STORE_INFO,
+                    serde_json::json!({}),
+                ),
+            ],
+        }),
+        LAYOUT_PRESET_CAMPAIGN => Some(StorefrontLayout {
+            version: STOREFRONT_LAYOUT_VERSION,
+            sections: vec![
+                styled_section(
+                    default_section(
+                        "announce",
+                        SECTION_TYPE_ANNOUNCEMENT_BAR,
+                        serde_json::json!({
+                            "text": "বিশেষ অফার চলছে — A special offer is on",
+                        }),
+                    ),
+                    SectionStyle {
+                        background_color: Some("#B71C1C".to_string()),
+                        text_color: Some("#FFFFFF".to_string()),
+                        align: None,
+                        padding: Some(SECTION_PADDING_SMALL.to_string()),
+                    },
+                ),
+                styled_section(
+                    default_section(
+                        "hero",
+                        SECTION_TYPE_HERO,
+                        serde_json::json!({
+                            "headline": "অফারের কালেকশন — The offer collection",
+                        }),
+                    ),
+                    SectionStyle {
+                        background_color: None,
+                        text_color: None,
+                        align: Some(SECTION_ALIGN_CENTER.to_string()),
+                        padding: Some(SECTION_PADDING_MEDIUM.to_string()),
+                    },
+                ),
+                styled_section(
+                    default_section(
+                        "story",
+                        SECTION_TYPE_RICH_TEXT,
+                        serde_json::json!({
+                            "heading": "অফারের বিবরণ — About this offer",
+                            "body": "সীমিত সময়ের জন্য নির্বাচিত পণ্যে বিশেষ ছাড়। — Special prices on selected products, for a limited time only.",
+                        }),
+                    ),
+                    SectionStyle {
+                        background_color: Some("#E8F5E9".to_string()),
+                        text_color: None,
+                        align: Some(SECTION_ALIGN_CENTER.to_string()),
+                        padding: Some(SECTION_PADDING_LARGE.to_string()),
+                    },
+                ),
+                default_rail(
+                    "rail-on-sale",
+                    RAIL_SOURCE_ON_SALE,
+                    "অফারে আছে — On sale at this store",
+                ),
+                default_section(
+                    "all-products",
+                    SECTION_TYPE_PRODUCT_GRID,
+                    serde_json::json!({}),
+                ),
+                default_section(
+                    "store-info",
+                    SECTION_TYPE_STORE_INFO,
+                    serde_json::json!({}),
+                ),
+            ],
+        }),
         _ => None,
     }
+}
+
+/// One curated per-section style preset (Wave 62): a
+/// named style bundle the editor offers as a one-tap
+/// starting point for ONE section's style. Like the
+/// section-type catalogue, the presets are data served
+/// by the API — not UI copy buried in the web app — so
+/// every client offers the same bundles, and every
+/// bundle is built from values the style validator
+/// accepts (a unit test pins that).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SectionStylePreset {
+    /// The preset's stable key.
+    pub key: &'static str,
+    /// The picker's English label.
+    pub label_en: &'static str,
+    /// The picker's Bangla label.
+    pub label_bn: &'static str,
+    /// The style the preset fills in.
+    pub style: SectionStyle,
+}
+
+/// The curated per-section style presets, in picker
+/// order (Wave 62). Deliberately few and deliberately
+/// plain: a dark band for announcements and calls to
+/// action, a soft tint for story blocks, and a centred
+/// roomy treatment for quotes and statements. A preset
+/// only ever fills the style object — applying one is
+/// the seller's draft edit, validated on save like any
+/// other style, and it never touches branding (theme
+/// and brand colour stay on the branding page).
+pub fn storefront_style_presets() -> Vec<SectionStylePreset> {
+    vec![
+        SectionStylePreset {
+            key: "dark-band",
+            label_en: "Dark band",
+            label_bn: "গাঢ় ব্যান্ড",
+            style: SectionStyle {
+                background_color: Some("#212121".to_string()),
+                text_color: Some("#FFFFFF".to_string()),
+                align: Some(SECTION_ALIGN_CENTER.to_string()),
+                padding: Some(SECTION_PADDING_MEDIUM.to_string()),
+            },
+        },
+        SectionStylePreset {
+            key: "soft-tint",
+            label_en: "Soft tint",
+            label_bn: "হালকা আভা",
+            style: SectionStyle {
+                background_color: Some("#F5F5F5".to_string()),
+                text_color: None,
+                align: None,
+                padding: Some(SECTION_PADDING_MEDIUM.to_string()),
+            },
+        },
+        SectionStylePreset {
+            key: "centred-roomy",
+            label_en: "Centred & roomy",
+            label_bn: "মাঝে, খোলামেলা",
+            style: SectionStyle {
+                background_color: None,
+                text_color: None,
+                align: Some(SECTION_ALIGN_CENTER.to_string()),
+                padding: Some(SECTION_PADDING_LARGE.to_string()),
+            },
+        },
+    ]
 }
 
 /// One section type's editor metadata: the names and the
@@ -10640,6 +11392,34 @@ pub fn storefront_section_catalogue() -> Vec<SectionTypeMeta> {
             label_bn: "সাধারণ প্রশ্ন",
             description_en: "Question and answer pairs — delivery, payment and returns, answered before buyers ask.",
             description_bn: "প্রশ্ন-উত্তরের জোড়া — ডেলিভারি, পেমেন্ট ও রিটার্নের উত্তর, ক্রেতা জিজ্ঞেস করার আগেই।",
+        },
+        SectionTypeMeta {
+            section_type: SECTION_TYPE_ANNOUNCEMENT_BAR,
+            label_en: "Announcement bar",
+            label_bn: "ঘোষণা বার",
+            description_en: "One line of your own announcement at the top of the storefront — a campaign line you can schedule, separate from your branding announcement.",
+            description_bn: "স্টোরফ্রন্টের একদম উপরে আপনার নিজের এক লাইনের ঘোষণা — সময়সূচি দেওয়া যায় এমন প্রচারণার লাইন, ব্র্যান্ডিং ঘোষণা থেকে আলাদা।",
+        },
+        SectionTypeMeta {
+            section_type: SECTION_TYPE_TESTIMONIALS,
+            label_en: "Testimonials",
+            label_bn: "ক্রেতাদের মতামত",
+            description_en: "Quotes from your buyers — what they said, in their words, with their name and place.",
+            description_bn: "আপনার ক্রেতাদের উদ্ধৃতি — তারা যা বলেছেন, তাদের নিজের ভাষায়, নাম ও এলাকাসহ।",
+        },
+        SectionTypeMeta {
+            section_type: SECTION_TYPE_GALLERY,
+            label_en: "Gallery",
+            label_bn: "গ্যালারি",
+            description_en: "A grid of your own images with captions — a lookbook, your workshop, your size charts.",
+            description_bn: "ক্যাপশনসহ আপনার নিজের ছবির গ্রিড — লুকবুক, আপনার ওয়ার্কশপ, সাইজ চার্ট।",
+        },
+        SectionTypeMeta {
+            section_type: SECTION_TYPE_VIDEO_BANNER,
+            label_en: "Video banner",
+            label_bn: "ভিডিও ব্যানার",
+            description_en: "One video with a poster image and caption — a product film or your store's story. Host the video file and paste its link.",
+            description_bn: "পোস্টার ছবি ও ক্যাপশনসহ একটি ভিডিও — পণ্যের ফিল্ম বা আপনার স্টোরের গল্প। ভিডিও ফাইলটি হোস্ট করে লিংকটি বসান।",
         },
     ]
 }
@@ -18066,6 +18846,7 @@ mod tests {
             section_type: section_type.to_string(),
             enabled: true,
             config,
+            style: None,
             starts_at: None,
             ends_at: None,
         }
@@ -19386,5 +20167,671 @@ mod tests {
         assert!(body.contains("••5N1D"), "{body}");
         // The sweep window is a positive week.
         assert_eq!(GIFT_CARD_EXPIRY_REMINDER_WINDOW_DAYS, 7);
+    }
+
+    // -- Wave 62: theme editor v2 (section styles + new types) --
+
+    fn w62_styled_section(
+        id: &str,
+        section_type: &str,
+        config: serde_json::Value,
+        style: SectionStyle,
+    ) -> StorefrontSection {
+        let mut section = w58_section(id, section_type, config);
+        section.style = Some(style);
+        section
+    }
+
+    #[test]
+    fn wave62_style_colours_normalise_to_uppercase_hex() {
+        let style = validate_section_style(&SectionStyle {
+            background_color: Some("#ff5722".to_string()),
+            text_color: Some("  #1b5e20 ".to_string()),
+            align: None,
+            padding: None,
+        })
+        .expect("style validates")
+        .expect("style survives");
+        assert_eq!(style.background_color.as_deref(), Some("#FF5722"));
+        assert_eq!(style.text_color.as_deref(), Some("#1B5E20"));
+    }
+
+    #[test]
+    fn wave62_style_rejects_non_hex_colours() {
+        for bad in ["red", "FF5722", "1234567", "#12345", "#1234567", "#GGGGGG", "#FF 572", "url(evil)"] {
+            let error = validate_section_style(&SectionStyle {
+                background_color: Some(bad.to_string()),
+                ..SectionStyle::default()
+            })
+            .expect_err("bad colour refused");
+            assert!(
+                error.contains("background colour"),
+                "error names the field: {error}"
+            );
+        }
+        let error = validate_section_style(&SectionStyle {
+            text_color: Some("blue".to_string()),
+            ..SectionStyle::default()
+        })
+        .expect_err("bad text colour refused");
+        assert!(error.contains("text colour"), "{error}");
+    }
+
+    #[test]
+    fn wave62_style_vocabularies_are_closed() {
+        for bad in ["middle", "CENTER", "justified", ""] {
+            if bad.is_empty() {
+                continue; // blank clears, covered below
+            }
+            let error = validate_section_style(&SectionStyle {
+                align: Some(bad.to_string()),
+                ..SectionStyle::default()
+            })
+            .expect_err("bad alignment refused");
+            assert!(error.contains("alignment"), "{error}");
+        }
+        for good in SECTION_ALIGNS {
+            let style = validate_section_style(&SectionStyle {
+                align: Some(good.to_string()),
+                ..SectionStyle::default()
+            })
+            .expect("alignment validates")
+            .expect("style survives");
+            assert_eq!(style.align.as_deref(), Some(good));
+        }
+        for bad in ["huge", "md", "10px", "1rem"] {
+            let error = validate_section_style(&SectionStyle {
+                padding: Some(bad.to_string()),
+                ..SectionStyle::default()
+            })
+            .expect_err("bad padding refused");
+            assert!(error.contains("padding"), "{error}");
+        }
+        for good in SECTION_PADDINGS {
+            let style = validate_section_style(&SectionStyle {
+                padding: Some(good.to_string()),
+                ..SectionStyle::default()
+            })
+            .expect("padding validates")
+            .expect("style survives");
+            assert_eq!(style.padding.as_deref(), Some(good));
+        }
+    }
+
+    #[test]
+    fn wave62_empty_style_normalises_away() {
+        // No fields at all.
+        assert_eq!(
+            validate_section_style(&SectionStyle::default()).expect("validates"),
+            None
+        );
+        // Every field blank — the seller cleared the form.
+        assert_eq!(
+            validate_section_style(&SectionStyle {
+                background_color: Some("  ".to_string()),
+                text_color: Some(String::new()),
+                align: Some(" ".to_string()),
+                padding: None,
+            })
+            .expect("validates"),
+            None
+        );
+    }
+
+    #[test]
+    fn wave62_style_survives_layout_validation_on_a_known_type() {
+        let layout = validate_storefront_layout(&w58_layout(vec![w62_styled_section(
+            "note",
+            SECTION_TYPE_RICH_TEXT,
+            serde_json::json!({ "body": "Hello" }),
+            SectionStyle {
+                background_color: Some("#e8f5e9".to_string()),
+                align: Some(SECTION_ALIGN_CENTER.to_string()),
+                ..SectionStyle::default()
+            },
+        )]))
+        .expect("layout validates");
+        let style = layout.sections[0]
+            .style
+            .as_ref()
+            .expect("style kept through the field-by-field rebuild");
+        assert_eq!(style.background_color.as_deref(), Some("#E8F5E9"));
+        assert_eq!(style.align.as_deref(), Some("center"));
+        // And serialises as a sibling of config, never inside it.
+        let value = serde_json::to_value(&layout).expect("serialise");
+        assert_eq!(
+            value["sections"][0]["style"]["background_color"],
+            serde_json::json!("#E8F5E9")
+        );
+        assert!(value["sections"][0]["config"].get("style").is_none());
+    }
+
+    #[test]
+    fn wave62_bad_style_fails_the_whole_layout_and_names_the_section() {
+        let error = validate_storefront_layout(&w58_layout(vec![
+            w58_section("hero", SECTION_TYPE_HERO, serde_json::json!({})),
+            w62_styled_section(
+                "note",
+                SECTION_TYPE_RICH_TEXT,
+                serde_json::json!({ "body": "Hello" }),
+                SectionStyle {
+                    padding: Some("enormous".to_string()),
+                    ..SectionStyle::default()
+                },
+            ),
+        ]))
+        .expect_err("bad style refused");
+        assert!(error.contains("section 2"), "{error}");
+        assert!(error.contains("rich_text"), "{error}");
+        assert!(error.contains("padding"), "{error}");
+    }
+
+    #[test]
+    fn wave62_unknown_type_style_is_carried_verbatim() {
+        // A future type's style is a future build's shape:
+        // this build does not judge it (the forward-
+        // tolerance rule), exactly like its config.
+        let layout = validate_storefront_layout(&w58_layout(vec![w62_styled_section(
+            "future",
+            "ar_try_on",
+            serde_json::json!({ "model": "v2" }),
+            SectionStyle {
+                align: Some("justified".to_string()),
+                ..SectionStyle::default()
+            },
+        )]))
+        .expect("future layout validates");
+        assert_eq!(
+            layout.sections[0]
+                .style
+                .as_ref()
+                .and_then(|style| style.align.as_deref()),
+            Some("justified")
+        );
+    }
+
+    #[test]
+    fn wave62_unstyled_sections_serialise_without_a_style_key() {
+        // The byte-equivalence law: a Wave 58 document
+        // gains no new key from Wave 62 existing.
+        let layout = validate_storefront_layout(&default_storefront_layout())
+            .expect("default validates");
+        let value = serde_json::to_value(&layout).expect("serialise");
+        for section in value["sections"].as_array().expect("sections") {
+            assert!(
+                section.get("style").is_none(),
+                "no style key on {}",
+                section["id"]
+            );
+        }
+        // And a stored Wave 58 document (no style keys
+        // anywhere) parses to style: None throughout.
+        let text = serde_json::to_string(&value).expect("serialise");
+        let parsed: StorefrontLayout = serde_json::from_str(&text).expect("parse");
+        assert!(parsed.sections.iter().all(|s| s.style.is_none()));
+    }
+
+    #[test]
+    fn wave62_style_round_trip_is_stable() {
+        let layout = validate_storefront_layout(&w58_layout(vec![w62_styled_section(
+            "note",
+            SECTION_TYPE_RICH_TEXT,
+            serde_json::json!({ "body": "Hello" }),
+            SectionStyle {
+                background_color: Some("#FFF8E1".to_string()),
+                text_color: Some("#1A1A1A".to_string()),
+                align: Some(SECTION_ALIGN_RIGHT.to_string()),
+                padding: Some(SECTION_PADDING_MEDIUM.to_string()),
+            },
+        )]))
+        .expect("layout validates");
+        let text = serde_json::to_string(&layout).expect("serialise");
+        let parsed: StorefrontLayout = serde_json::from_str(&text).expect("parse back");
+        assert_eq!(parsed, layout);
+    }
+
+    #[test]
+    fn wave62_announcement_bar_rules() {
+        let layout = validate_storefront_layout(&w58_layout(vec![w58_section(
+            "announce",
+            SECTION_TYPE_ANNOUNCEMENT_BAR,
+            serde_json::json!({
+                "text": "  ঈদ অফার চলছে  ",
+                "link_url": "/shop",
+                "link_label": "কিনুন",
+            }),
+        )]))
+        .expect("bar validates");
+        let config = &layout.sections[0].config;
+        assert_eq!(config["text"], serde_json::json!("ঈদ অফার চলছে"));
+        assert_eq!(config["link_url"], serde_json::json!("/shop"));
+        assert_eq!(config["link_label"], serde_json::json!("কিনুন"));
+        // Text is required.
+        let error = validate_storefront_layout(&w58_layout(vec![w58_section(
+            "announce",
+            SECTION_TYPE_ANNOUNCEMENT_BAR,
+            serde_json::json!({ "text": "   " }),
+        )]))
+        .expect_err("blank text refused");
+        assert!(error.contains("announcement"), "{error}");
+        // Over the cap is refused.
+        let long = "x".repeat(MAX_SECTION_ANNOUNCEMENT_CHARS + 1);
+        let error = validate_storefront_layout(&w58_layout(vec![w58_section(
+            "announce",
+            SECTION_TYPE_ANNOUNCEMENT_BAR,
+            serde_json::json!({ "text": long }),
+        )]))
+        .expect_err("over-long text refused");
+        assert!(error.contains("announcement text"), "{error}");
+        // A javascript: link is refused by the link rule.
+        let error = validate_storefront_layout(&w58_layout(vec![w58_section(
+            "announce",
+            SECTION_TYPE_ANNOUNCEMENT_BAR,
+            serde_json::json!({ "text": "Hi", "link_url": "javascript:alert(1)" }),
+        )]))
+        .expect_err("javascript link refused");
+        assert!(error.contains("section 1"), "{error}");
+    }
+
+    #[test]
+    fn wave62_testimonials_rules() {
+        let layout = validate_storefront_layout(&w58_layout(vec![w58_section(
+            "words",
+            SECTION_TYPE_TESTIMONIALS,
+            serde_json::json!({
+                "title": "ক্রেতারা যা বলছেন",
+                "items": [
+                    { "quote": "  খুব ভালো সার্ভিস  ", "author": " রহিম ", "role": "" },
+                    { "quote": "Fast delivery", "extra": "dropped" },
+                ],
+            }),
+        )]))
+        .expect("testimonials validate");
+        let config = &layout.sections[0].config;
+        assert_eq!(config["title"], serde_json::json!("ক্রেতারা যা বলছেন"));
+        let items = config["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["quote"], serde_json::json!("খুব ভালো সার্ভিস"));
+        assert_eq!(items[0]["author"], serde_json::json!("রহিম"));
+        // A blank role is omitted, not stored empty; an
+        // unknown item key is dropped by normalisation.
+        assert!(items[0].get("role").is_none());
+        assert!(items[1].get("author").is_none());
+        assert!(items[1].get("extra").is_none());
+        // Bounds: no items, too many items, a quoteless
+        // item, an over-long quote.
+        for bad in [
+            serde_json::json!({ "items": [] }),
+            serde_json::json!({ "items": [{ "quote": " " }] }),
+            serde_json::json!({ "items": [{ "quote": "x".repeat(MAX_TESTIMONIAL_QUOTE_CHARS + 1) }] }),
+            serde_json::json!({}),
+        ] {
+            assert!(
+                validate_storefront_layout(&w58_layout(vec![w58_section(
+                    "words",
+                    SECTION_TYPE_TESTIMONIALS,
+                    bad,
+                )]))
+                .is_err(),
+                "bad testimonials refused"
+            );
+        }
+        let too_many: Vec<serde_json::Value> = (0..=MAX_TESTIMONIALS)
+            .map(|i| serde_json::json!({ "quote": format!("quote {i}") }))
+            .collect();
+        assert!(
+            validate_storefront_layout(&w58_layout(vec![w58_section(
+                "words",
+                SECTION_TYPE_TESTIMONIALS,
+                serde_json::json!({ "items": too_many }),
+            )]))
+            .is_err(),
+            "too many quotes refused"
+        );
+    }
+
+    #[test]
+    fn wave62_gallery_rules() {
+        let layout = validate_storefront_layout(&w58_layout(vec![w58_section(
+            "lookbook",
+            SECTION_TYPE_GALLERY,
+            serde_json::json!({
+                "items": [
+                    {
+                        "image_url": "https://cdn.example.com/a.jpg",
+                        "caption": "ওয়ার্কশপ",
+                        "link_url": "https://example.com/tour",
+                    },
+                    { "image_url": "https://cdn.example.com/b.jpg" },
+                ],
+            }),
+        )]))
+        .expect("gallery validates");
+        let items = layout.sections[0].config["items"]
+            .as_array()
+            .expect("items");
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0]["image_url"],
+            serde_json::json!("https://cdn.example.com/a.jpg")
+        );
+        assert_eq!(items[0]["caption"], serde_json::json!("ওয়ার্কশপ"));
+        assert!(items[1].get("caption").is_none());
+        assert!(items[1].get("link_url").is_none());
+        // An image is required per item, under the image
+        // URL rule (no data: or relative smuggling).
+        for bad_url in ["", "data:image/png;base64,x", "/images/a.jpg", "ftp://x/a.jpg"] {
+            assert!(
+                validate_storefront_layout(&w58_layout(vec![w58_section(
+                    "lookbook",
+                    SECTION_TYPE_GALLERY,
+                    serde_json::json!({ "items": [{ "image_url": bad_url }] }),
+                )]))
+                .is_err(),
+                "bad gallery image refused: {bad_url}"
+            );
+        }
+        let too_many: Vec<serde_json::Value> = (0..=MAX_GALLERY_ITEMS)
+            .map(|_| serde_json::json!({ "image_url": "https://cdn.example.com/a.jpg" }))
+            .collect();
+        assert!(
+            validate_storefront_layout(&w58_layout(vec![w58_section(
+                "lookbook",
+                SECTION_TYPE_GALLERY,
+                serde_json::json!({ "items": too_many }),
+            )]))
+            .is_err(),
+            "too many images refused"
+        );
+    }
+
+    #[test]
+    fn wave62_video_url_rule() {
+        for good in [
+            "https://cdn.example.com/film.mp4",
+            "http://localhost:9000/bucket/film.mp4",
+            "/media/store/film-orig.mp4",
+            "/shop",
+            "HTTPS://CDN.EXAMPLE.COM/FILM.MP4",
+        ] {
+            assert_eq!(
+                validate_section_video_url(good).expect("video URL validates"),
+                good
+            );
+        }
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "data:video/mp4;base64,x",
+            "//evil.example.com/film.mp4",
+            "https://user:pass@cdn.example.com/film.mp4",
+            "https://",
+            "https://cdn.example.com/a b.mp4",
+            "https:\\evil.example.com\\film.mp4",
+            "film.mp4",
+        ] {
+            assert!(
+                validate_section_video_url(bad).is_err(),
+                "bad video URL refused: {bad}"
+            );
+        }
+        let long = format!("https://cdn.example.com/{}.mp4", "x".repeat(2_048));
+        assert!(validate_section_video_url(&long).is_err(), "over-long refused");
+    }
+
+    #[test]
+    fn wave62_video_banner_rules() {
+        let layout = validate_storefront_layout(&w58_layout(vec![w58_section(
+            "film",
+            SECTION_TYPE_VIDEO_BANNER,
+            serde_json::json!({
+                "title": "আমাদের গল্প",
+                "video_url": "/media/store/film-orig.mp4",
+                "poster_url": "https://cdn.example.com/poster.jpg",
+                "caption": "ওয়ার্কশপ থেকে",
+            }),
+        )]))
+        .expect("video banner validates");
+        let config = &layout.sections[0].config;
+        assert_eq!(
+            config["video_url"],
+            serde_json::json!("/media/store/film-orig.mp4")
+        );
+        assert_eq!(
+            config["poster_url"],
+            serde_json::json!("https://cdn.example.com/poster.jpg")
+        );
+        // The video URL is required.
+        assert!(
+            validate_storefront_layout(&w58_layout(vec![w58_section(
+                "film",
+                SECTION_TYPE_VIDEO_BANNER,
+                serde_json::json!({ "poster_url": "https://cdn.example.com/p.jpg" }),
+            )]))
+            .is_err(),
+            "missing video refused"
+        );
+        // The poster follows the image rule.
+        assert!(
+            validate_storefront_layout(&w58_layout(vec![w58_section(
+                "film",
+                SECTION_TYPE_VIDEO_BANNER,
+                serde_json::json!({
+                    "video_url": "https://cdn.example.com/f.mp4",
+                    "poster_url": "data:image/png;base64,x",
+                }),
+            )]))
+            .is_err(),
+            "bad poster refused"
+        );
+    }
+
+    #[test]
+    fn wave62_new_types_are_in_the_catalogue_in_order() {
+        assert_eq!(STOREFRONT_SECTION_TYPES.len(), 13);
+        let catalogue = storefront_section_catalogue();
+        assert_eq!(catalogue.len(), STOREFRONT_SECTION_TYPES.len());
+        for (meta, expected) in catalogue.iter().zip(STOREFRONT_SECTION_TYPES.iter()) {
+            assert_eq!(meta.section_type, *expected);
+            assert!(!meta.label_en.is_empty());
+            assert!(!meta.label_bn.is_empty());
+            assert!(!meta.description_en.is_empty());
+            assert!(!meta.description_bn.is_empty());
+        }
+        for new_type in [
+            SECTION_TYPE_ANNOUNCEMENT_BAR,
+            SECTION_TYPE_TESTIMONIALS,
+            SECTION_TYPE_GALLERY,
+            SECTION_TYPE_VIDEO_BANNER,
+        ] {
+            assert!(is_known_section_type(new_type), "{new_type} is known");
+        }
+    }
+
+    #[test]
+    fn wave62_new_presets_validate_with_their_styles() {
+        assert_eq!(STOREFRONT_LAYOUT_PRESETS.len(), 5);
+        let showcase = storefront_layout_preset(LAYOUT_PRESET_SHOWCASE).expect("showcase");
+        assert_eq!(showcase.sections.len(), 7);
+        validate_storefront_layout(&showcase).expect("showcase validates");
+        let bar = &showcase.sections[0];
+        assert_eq!(bar.section_type, SECTION_TYPE_ANNOUNCEMENT_BAR);
+        let style = bar.style.as_ref().expect("bar is styled");
+        assert_eq!(style.background_color.as_deref(), Some("#1B5E20"));
+        assert_eq!(style.text_color.as_deref(), Some("#FFFFFF"));
+        // The testimonials band keeps its style through a
+        // full validation round (no silent stripping).
+        let validated = validate_storefront_layout(&showcase).expect("validates");
+        let words = validated
+            .sections
+            .iter()
+            .find(|s| s.section_type == SECTION_TYPE_TESTIMONIALS)
+            .expect("testimonials in showcase");
+        assert_eq!(
+            words.style.as_ref().and_then(|s| s.align.as_deref()),
+            Some("center")
+        );
+        let campaign = storefront_layout_preset(LAYOUT_PRESET_CAMPAIGN).expect("campaign");
+        assert_eq!(campaign.sections.len(), 6);
+        validate_storefront_layout(&campaign).expect("campaign validates");
+        // The default layout is untouched by the new
+        // presets existing: still the Wave 58 nine, still
+        // style-free.
+        let default = default_storefront_layout();
+        assert_eq!(default.sections.len(), 9);
+        assert!(default.sections.iter().all(|s| s.style.is_none()));
+    }
+
+    #[test]
+    fn wave62_legacy_presets_are_style_free() {
+        // The three Wave 58 presets predate styles:
+        // applying one must never restyle a store, so
+        // every section in them stays style-free (the
+        // styled bundles are showcase/campaign only).
+        for key in [
+            LAYOUT_PRESET_DEFAULT,
+            LAYOUT_PRESET_MINIMAL,
+            LAYOUT_PRESET_MERCHANDISING,
+        ] {
+            let preset = storefront_layout_preset(key).expect("legacy preset exists");
+            assert!(
+                preset.sections.iter().all(|s| s.style.is_none()),
+                "preset {key} carries no styles"
+            );
+            validate_storefront_layout(&preset).expect("legacy preset validates");
+        }
+    }
+
+    /// One styled section of a type, with the smallest
+    /// config that type accepts.
+    fn wave62_styled_section(id: &str, section_type: &str) -> StorefrontSection {
+        StorefrontSection {
+            id: id.to_string(),
+            section_type: section_type.to_string(),
+            enabled: true,
+            config: serde_json::json!({}),
+            style: Some(SectionStyle {
+                background_color: Some("#e8f5e9".to_string()),
+                text_color: None,
+                align: Some(SECTION_ALIGN_CENTER.to_string()),
+                padding: None,
+            }),
+            starts_at: None,
+            ends_at: None,
+        }
+    }
+
+    #[test]
+    fn wave62_style_validates_on_every_known_type() {
+        // The style is type-agnostic: it validates (and
+        // normalises) the same way on a hero, a grid, an
+        // info block and a shelf — no type silently drops
+        // or specially handles it.
+        for section_type in [
+            SECTION_TYPE_HERO,
+            SECTION_TYPE_PRODUCT_GRID,
+            SECTION_TYPE_STORE_INFO,
+            SECTION_TYPE_COLLECTION_SHELF,
+            SECTION_TYPE_CATEGORY_GRID,
+        ] {
+            let layout = StorefrontLayout {
+                version: STOREFRONT_LAYOUT_VERSION,
+                sections: vec![wave62_styled_section("s1", section_type)],
+            };
+            let validated = validate_storefront_layout(&layout)
+                .unwrap_or_else(|e| panic!("{section_type} validates: {e}"));
+            let style = validated.sections[0]
+                .style
+                .as_ref()
+                .expect("style survives validation");
+            assert_eq!(style.background_color.as_deref(), Some("#E8F5E9"));
+            assert_eq!(style.align.as_deref(), Some("center"));
+        }
+    }
+
+    #[test]
+    fn wave62_style_error_names_its_own_section_position() {
+        // With several styled sections, the refusal
+        // names the position of the BAD one — the editor
+        // shows the message verbatim, so a wrong position
+        // would send the seller hunting the wrong card.
+        let mut bad = wave62_styled_section("s3", SECTION_TYPE_HERO);
+        bad.style = Some(SectionStyle {
+            align: Some("sideways".to_string()),
+            ..SectionStyle::default()
+        });
+        let layout = StorefrontLayout {
+            version: STOREFRONT_LAYOUT_VERSION,
+            sections: vec![
+                wave62_styled_section("s1", SECTION_TYPE_HERO),
+                wave62_styled_section("s2", SECTION_TYPE_PRODUCT_GRID),
+                bad,
+            ],
+        };
+        let error = validate_storefront_layout(&layout).expect_err("bad style refuses");
+        assert!(
+            error.contains("section 3"),
+            "the error names section 3: {error}"
+        );
+        assert!(
+            error.contains("alignment"),
+            "the error names the field: {error}"
+        );
+    }
+
+    #[test]
+    fn wave62_styled_layout_serialisation_round_trip() {
+        // The stored document is JSON: a validated styled
+        // layout serialised and parsed back is the same
+        // layout (this is the store_layouts round trip in
+        // miniature).
+        let layout = StorefrontLayout {
+            version: STOREFRONT_LAYOUT_VERSION,
+            sections: vec![
+                wave62_styled_section("s1", SECTION_TYPE_HERO),
+                wave62_styled_section("s2", SECTION_TYPE_PRODUCT_GRID),
+            ],
+        };
+        let validated = validate_storefront_layout(&layout).expect("validates");
+        let text = serde_json::to_string(&validated).expect("serialises");
+        let back: StorefrontLayout =
+            serde_json::from_str(&text).expect("parses back");
+        assert_eq!(back, validated);
+        // And the unstyled second half of the law: a
+        // style-free section's JSON has no style key.
+        let plain = StorefrontLayout {
+            version: STOREFRONT_LAYOUT_VERSION,
+            sections: vec![StorefrontSection {
+                style: None,
+                ..wave62_styled_section("s1", SECTION_TYPE_HERO)
+            }],
+        };
+        let value = serde_json::to_value(&plain).expect("serialises");
+        assert!(
+            value["sections"][0].get("style").is_none(),
+            "no style key in the stored shape: {value}"
+        );
+    }
+
+    #[test]
+    fn wave62_style_presets_are_stable_catalogue_data() {
+        let presets = storefront_style_presets();
+        let keys: Vec<&str> = presets.iter().map(|preset| preset.key).collect();
+        assert_eq!(keys, vec!["dark-band", "soft-tint", "centred-roomy"]);
+        for preset in &presets {
+            // A preset is a bundle a seller applies in one
+            // tap: it must be non-empty, labelled in both
+            // languages, and valid as served (no
+            // normalisation surprises on save).
+            assert!(!preset.style.is_empty(), "preset {} is non-empty", preset.key);
+            assert!(!preset.label_en.is_empty());
+            assert!(!preset.label_bn.is_empty());
+            assert_eq!(
+                validate_section_style(&preset.style).expect("preset validates"),
+                Some(preset.style.clone()),
+                "preset {} is served already-normalised",
+                preset.key
+            );
+        }
     }
 }

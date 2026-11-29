@@ -114,8 +114,18 @@ export default function StorefrontLayout({
     return <>{children}</>;
   }
 
-  const heroes = layout.sections.filter((section) => section.type === "hero");
-  const rest = layout.sections.filter((section) => section.type !== "hero");
+  // The crown group: heroes and (Wave 62) announcement
+  // bars render above the page children; everything else
+  // below. For every layout that existed before Wave 62
+  // this partition is the Wave 58 one exactly — the
+  // announcement-bar type cannot occur in them — and
+  // within each group the layout's own order holds.
+  const heroes = layout.sections.filter(
+    (section) => section.type === "hero" || section.type === "announcement_bar"
+  );
+  const rest = layout.sections.filter(
+    (section) => section.type !== "hero" && section.type !== "announcement_bar"
+  );
   return (
     <>
       {heroes.map((section) => (

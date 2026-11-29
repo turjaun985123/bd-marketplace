@@ -872,3 +872,50 @@ a.queue-row:focus-visible, .kpi-tile--link:focus-visible { outline: 2px solid va
 .item-lines li:last-child { border-bottom: none; }
 .sub-detail { border-top: 1px solid var(--border); padding-top: var(--space-2); margin-top: var(--space-2); }
 .admin-error-text { color: var(--danger-700); font-size: var(--text-sm); }
+
+/* Wave 62 — theme editor v2: styled section wrappers, the four
+   new section types, and the editor's drag-and-drop + style form.
+   The wrapper exists ONLY around a section that carries a style
+   (the components render unstyled sections unwrapped), so these
+   rules can never restyle a pre-Wave-62 storefront. Colours and
+   padding arrive inline from validated values; nothing here
+   builds CSS out of seller text. */
+.storefront-section { border-radius: var(--radius); }
+.storefront-section:empty { display: none; }
+.storefront-section h2 { color: inherit; }
+.storefront-section .store-collection-count,
+.storefront-section .store-category-count,
+.storefront-section .store-category-path,
+.storefront-section .storefront-banner-figure figcaption,
+.storefront-section .storefront-gallery-item figcaption { color: inherit; opacity: 0.75; }
+.storefront-announcement { display: flex; align-items: center; justify-content: center; gap: var(--space-3); flex-wrap: wrap; padding: 10px 14px; border-radius: 8px; text-align: center; font-weight: 600; background: #f5f5f5; margin: var(--space-2) 0; }
+.storefront-announcement-text { min-width: 0; overflow-wrap: anywhere; }
+.storefront-announcement-link { font-weight: 700; text-decoration: underline; color: inherit; }
+.storefront-testimonials { margin: var(--space-4) 0; }
+.storefront-testimonial-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--space-3); }
+.storefront-testimonial { margin: 0; padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); }
+.storefront-testimonial-quote { margin: 0; font-size: 1.05rem; line-height: 1.5; }
+.storefront-testimonial-quote::before { content: "“"; }
+.storefront-testimonial-quote::after { content: "”"; }
+.storefront-testimonial-byline { margin-top: var(--space-2); color: var(--text-muted); font-size: var(--text-sm); font-weight: 600; }
+.storefront-section .storefront-testimonial { background: transparent; color: inherit; border-color: currentColor; }
+.storefront-section .storefront-testimonial-byline { color: inherit; opacity: 0.75; }
+.storefront-gallery { margin: var(--space-4) 0; }
+.storefront-gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--space-3); }
+.storefront-gallery-item { margin: 0; }
+.storefront-gallery-image { width: 100%; height: 180px; object-fit: cover; border-radius: var(--radius); display: block; }
+.storefront-gallery-item figcaption { color: var(--text-muted); font-size: var(--text-sm); margin-top: var(--space-1); }
+.storefront-video-banner { margin: var(--space-4) 0; }
+.storefront-video { width: 100%; max-height: 420px; border-radius: var(--radius); background: #000; display: block; }
+.storefront-video-banner figcaption { display: flex; flex-direction: column; gap: var(--space-1); margin-top: var(--space-1); }
+.storefront-video-title { font-weight: 700; }
+.storefront-video-caption { color: var(--text-muted); font-size: var(--text-sm); }
+.storefront-section .storefront-video-caption { color: inherit; opacity: 0.75; }
+.layout-editor-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.layout-editor-drag-handle { cursor: grab; }
+.layout-editor-drag-handle:active { cursor: grabbing; }
+.layout-editor-card--dragging { opacity: 0.55; }
+.layout-editor-card--drop-target { outline: 2px dashed var(--brand-600); outline-offset: 2px; }
+.layout-editor-style { margin-top: var(--space-3); }
+.layout-editor-style input[type="color"] { padding: 2px; width: 44px; height: 30px; vertical-align: middle; }
+.layout-editor-style-presets { display: flex; gap: var(--space-2); flex-wrap: wrap; align-items: center; }

@@ -7074,6 +7074,122 @@ card's holder — the platform usually does not know
 who holds a bearer card, and pretending otherwise
 would mean inventing a recipient.
 
+## Wave 62 — theme editor v2: drag-and-drop, per-section styles, four new section types
+
+Wave 58's section editor grows into a theme editor.
+The layout document does not change shape — the style
+rides the same `store_layouts` JSONB (migration 0065),
+so there is **no migration**, the document `version`
+stays 1, and a store that never opens the editor is
+byte-identical to before: a section carries a style
+only when the seller sets one, the field is absent
+(not null, not empty) otherwise, and the platform
+default layout carries no styles at all.
+
+**Drag-and-drop reordering.** The editor's cards drag
+by their header (plain HTML5 drag-and-drop — no new
+dependency); the ↑/↓ buttons stay as the keyboard
+path, with bilingual aria-labels, and every completed
+move is announced through a polite live region. A drop
+changes only the draft's order — the save is still the
+one whole-document PUT, which accepts any ordering
+atomically and validates the whole document before
+anything is stored (a refused PUT leaves the previous
+layout byte-identical). Section identity is the id,
+never the slot: view/click analytics recorded against
+an id follow the section to its new position.
+
+**Per-section styles.** A section may carry a `style`
+object beside its `config`, with four optional fields:
+`background_color` and `text_color` (`#RRGGBB` hex —
+the domain's shared hex validator, normalised to
+uppercase), `align` (`left` / `center` / `right`) and
+`padding` (`none` / `small` / `medium` / `large`). The
+vocabularies are closed and served by the catalogue
+(`style_aligns` / `style_paddings`), so the editor's
+selects are built from the API's own lists. Validation
+is server-side in the domain validator, with bilingual
+errors naming the section and the field; an emptied
+style normalises away entirely. An UNKNOWN (future)
+type's style is carried verbatim, unvalidated, exactly
+like its config — forward tolerance is not weakened.
+On the public storefront a styled section is wrapped
+in a `.storefront-section` div whose inline style is
+built only from re-validated pieces (a stored colour
+is applied only if it matches the hex shape in the
+renderer too; alignment and padding come from closed
+lookup tables) — seller input never becomes raw CSS
+or HTML. Unstyled sections render with no wrapper at
+all, so their markup is the Wave 58 markup. The editor
+offers per-section style presets (dark band, soft
+tint, centred & roomy) as one-tap starting points, and
+the catalogue gains two styled whole-layout presets,
+**Showcase** and **Campaign**; the three Wave 58
+presets stay style-free.
+
+**Four new section types** (the catalogue now lists
+thirteen): `announcement_bar` — a slim message band
+with an optional link, rendered in the storefront's
+crown group alongside heroes (its text is its own
+config; the branding announcement still rides the
+hero, unchanged); `testimonials` — one to six buyer
+quotes (quote required, ≤ 500 chars; author and role
+optional), resolved as a typed payload and rendered
+as plain-text blockquotes (deliberately NO review
+JSON-LD — seller-written quotes are not review data);
+`gallery` — one to eight images (image required,
+caption and link optional); `video_banner` — a video
+with optional poster, title and caption, rendered as
+a native `<video controls preload="metadata">` (never
+autoplay). All four obey the Wave 58 laws: scheduling
+windows and the enabled flag gate them, they drop from
+the public read when their content resolves empty,
+and the section-event beacons and stats work for them
+unchanged (events key on the section id alone).
+
+**URL rules, chosen deliberately.** Gallery images and
+the video poster use the shared branding image rule
+(absolute http/https URLs only) — the same rule the
+store logo and the hero image already live by, so a
+URL the branding page accepts is accepted in a layout
+and vice versa: one rule for every seller image on
+the platform. The video URL is the one place a
+site-relative path is allowed, following the
+banner-link shape (http/https, or any single-slash
+site path — in practice a `/media/…` path to a
+platform-hosted file) with the smuggling bans on top
+(no protocol-relative URLs, no credentials, no
+backslash, no spaces), and a longer length cap than
+a link, because signed CDN video URLs outgrow it.
+The media reaper learned the new reference
+shapes: gallery item images and video posters are
+live references that protect their objects; the video
+URL is deliberately not one (the media pipeline has
+no video upload path, so it is never one of this
+store's objects).
+
+**Access and audit.** Unchanged: the layout surface
+keeps the branding access rule (owner and
+manage_marketing members write; staff are a 403;
+strangers a 404; anonymous a 401), and this is a
+seller surface — no admin audit actions were added
+(the registry stays 54 actions / 18 families).
+
+**Honest limits:** styles are per-section only (no
+global theme editing here — theme and brand colour
+stay on the branding page, and the styled presets do
+not touch them, because a branding write would also
+re-skin invoices); no custom fonts, sizes or spacing
+beyond the padding scale (the closed vocabulary is
+the injection defence); no video uploads (the media
+pipeline is images-only — a video is an external
+http/https URL or an already-hosted `/media/…` path); the
+editor preview resolves client-side like Wave 58's,
+so a styled section previews through the same wrapper
+the public page uses, but per-visitor states (a
+scheduled section's window) follow the preview's
+existing clock rules, not the server's.
+
 ## How to run
 
 With a database (Wave 2 features):

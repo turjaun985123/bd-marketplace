@@ -1,12 +1,14 @@
 "use client";
 
 import Link from "next/link";
+import type { CSSProperties } from "react";
 import CategoryIcon from "./CategoryIcon";
 import ProductGrid from "./ProductGrid";
 import ProductImage from "./ProductImage";
 import ProductRail from "./ProductRail";
 import type {
   ResolvedSection,
+  SectionStyle,
   StoreTheme,
 } from "@/lib/api";
 
@@ -28,6 +30,18 @@ import type {
  * bold enlarges it), the announcement bar takes the
  * brand accent, and the catalogue grid takes the theme's
  * card layout. Sections are layout; theme is skin.
+ *
+ * Wave 62 adds four types (announcement bar, testimonials,
+ * gallery, video banner) and per-section STYLES: a
+ * section carrying a style is wrapped in a
+ * `.storefront-section` div whose inline style is built
+ * ONLY from validated pieces — a colour is applied only
+ * when it matches the `#RRGGBB` shape (stored values are
+ * treated as untrusted even though the API validates
+ * them), alignment and padding come from closed lookup
+ * tables. A section with no style renders exactly the
+ * Wave 58 markup, unwrapped, so unstyled storefronts are
+ * byte-identical to before.
  */
 
 export interface SectionViewContext {
@@ -46,6 +60,52 @@ export interface SectionViewContext {
 function cfgStr(config: Record<string, unknown>, key: string): string | null {
   const value = config[key];
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/** The only colour shape a style may carry (Wave 62). */
+const HEX_COLOUR = /^#[0-9A-Fa-f]{6}$/;
+
+/** The padding scale, as CSS values (Wave 62). */
+const SECTION_PADDINGS: Record<string, string> = {
+  none: "0",
+  small: "8px 12px",
+  medium: "16px",
+  large: "32px 24px",
+};
+
+/**
+ * Build the wrapper's inline style from a section style,
+ * or null when nothing usable is set. Every value is
+ * re-checked here: a colour must match the hex shape,
+ * alignment must be one of the three words, padding
+ * must be a key of the scale table — a stored value is
+ * never interpolated into CSS unchecked.
+ */
+function sectionStyleCss(
+  style: SectionStyle | null | undefined
+): CSSProperties | null {
+  if (!style) return null;
+  const css: CSSProperties = {};
+  if (style.background_color && HEX_COLOUR.test(style.background_color)) {
+    css.backgroundColor = style.background_color;
+  }
+  if (style.text_color && HEX_COLOUR.test(style.text_color)) {
+    css.color = style.text_color;
+  }
+  if (
+    style.align === "left" ||
+    style.align === "center" ||
+    style.align === "right"
+  ) {
+    css.textAlign = style.align;
+  }
+  if (
+    style.padding &&
+    Object.prototype.hasOwnProperty.call(SECTION_PADDINGS, style.padding)
+  ) {
+    css.padding = SECTION_PADDINGS[style.padding];
+  }
+  return Object.keys(css).length > 0 ? css : null;
 }
 
 /** The rail title defaults — the pre-Wave-58 storefront's own words. */
@@ -368,19 +428,140 @@ function FaqSection({ section }: { section: ResolvedSection }) {
   );
 }
 
-/**
- * Render ONE resolved section by type. Unknown (future)
- * types render nothing — the API already drops them from
- * the public model, and the editor preview does the
- * same, so this is a belt-and-braces null.
- */
-export default function StorefrontSectionView({
+function AnnouncementBarSection({
   section,
   context,
 }: {
   section: ResolvedSection;
   context: SectionViewContext;
 }) {
+  const text = cfgStr(section.config, "text");
+  if (!text) return null;
+  const linkUrl = cfgStr(section.config, "link_url");
+  const linkLabel = cfgStr(section.config, "link_label");
+  return (
+    <div className="storefront-announcement">
+      <span className="storefront-announcement-text">{text}</span>
+      {linkUrl && (
+        <Link
+          className="storefront-announcement-link"
+          href={linkUrl}
+          onClick={() => context.onSectionClick?.(section.id)}
+        >
+          {linkLabel ?? "দেখুন — View"}
+        </Link>
+      )}
+    </div>
+  );
+}
+
+function TestimonialsSection({ section }: { section: ResolvedSection }) {
+  const items = section.testimonials ?? [];
+  if (items.length === 0) return null;
+  const title = cfgStr(section.config, "title");
+  return (
+    <section className="storefront-testimonials">
+      {title && <h2>{title}</h2>}
+      <div className="storefront-testimonial-list">
+        {items.map((item, index) => (
+          <blockquote key={index} className="storefront-testimonial">
+            <p className="storefront-testimonial-quote">{item.quote}</p>
+            {(item.author || item.role) && (
+              <footer className="storefront-testimonial-byline">
+                {item.author}
+                {item.author && item.role ? " · " : ""}
+                {item.role}
+              </footer>
+            )}
+          </blockquote>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function GallerySection({
+  section,
+  context,
+}: {
+  section: ResolvedSection;
+  context: SectionViewContext;
+}) {
+  const items = section.gallery_items ?? [];
+  if (items.length === 0) return null;
+  const title = cfgStr(section.config, "title");
+  return (
+    <section className="storefront-gallery">
+      {title && <h2>{title}</h2>}
+      <div className="storefront-gallery-grid">
+        {items.map((item, index) => {
+          const image = (
+            <ProductImage
+              src={item.image_url}
+              alt={item.caption ?? ""}
+              className="storefront-gallery-image"
+            />
+          );
+          return (
+            <figure key={index} className="storefront-gallery-item">
+              {item.link_url ? (
+                <Link
+                  href={item.link_url}
+                  onClick={() => context.onSectionClick?.(section.id)}
+                >
+                  {image}
+                </Link>
+              ) : (
+                image
+              )}
+              {item.caption && <figcaption>{item.caption}</figcaption>}
+            </figure>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function VideoBannerSection({ section }: { section: ResolvedSection }) {
+  const videoUrl = cfgStr(section.config, "video_url");
+  if (!videoUrl) return null;
+  const posterUrl = cfgStr(section.config, "poster_url");
+  const title = cfgStr(section.config, "title");
+  const caption = cfgStr(section.config, "caption");
+  return (
+    <figure className="storefront-video-banner">
+      <video
+        className="storefront-video"
+        src={videoUrl}
+        poster={posterUrl ?? undefined}
+        controls
+        playsInline
+        preload="metadata"
+      />
+      {(title || caption) && (
+        <figcaption>
+          {title && <span className="storefront-video-title">{title}</span>}
+          {caption && (
+            <span className="storefront-video-caption">{caption}</span>
+          )}
+        </figcaption>
+      )}
+    </figure>
+  );
+}
+
+/**
+ * Render ONE resolved section by type, WITHOUT its
+ * style wrapper. Unknown (future) types render nothing
+ * — the API already drops them from the public model,
+ * and the editor preview does the same, so this is a
+ * belt-and-braces null.
+ */
+function renderSection(
+  section: ResolvedSection,
+  context: SectionViewContext
+) {
   switch (section.type) {
     case "hero":
       return <HeroSection section={section} context={context} />;
@@ -400,7 +581,41 @@ export default function StorefrontSectionView({
       return <StoreInfoSection section={section} />;
     case "faq":
       return <FaqSection section={section} />;
+    case "announcement_bar":
+      return <AnnouncementBarSection section={section} context={context} />;
+    case "testimonials":
+      return <TestimonialsSection section={section} />;
+    case "gallery":
+      return <GallerySection section={section} context={context} />;
+    case "video_banner":
+      return <VideoBannerSection section={section} />;
     default:
       return null;
   }
+}
+
+/**
+ * Render one resolved section, applying its Wave 62
+ * style when it carries one: the section's markup is
+ * wrapped in a `.storefront-section` div carrying the
+ * validated inline style. A section with NO style — or
+ * one that renders nothing — comes out exactly as
+ * Wave 58 rendered it: no wrapper, no extra DOM.
+ */
+export default function StorefrontSectionView({
+  section,
+  context,
+}: {
+  section: ResolvedSection;
+  context: SectionViewContext;
+}) {
+  const inner = renderSection(section, context);
+  if (inner === null) return null;
+  const css = sectionStyleCss(section.style);
+  if (!css) return inner;
+  return (
+    <div className="storefront-section" style={css}>
+      {inner}
+    </div>
+  );
 }

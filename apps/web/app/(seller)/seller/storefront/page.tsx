@@ -21,9 +21,11 @@ import {
   type LayoutCatalogue,
   type LayoutSection,
   type LayoutStats,
+  type LayoutStylePreset,
   type Product,
   type PublicStore,
   type ResolvedSection,
+  type SectionStyle,
   type SectionTypeMeta,
   type Store,
   type StoreCollection,
@@ -53,6 +55,20 @@ import { useAuth } from "@/hooks/useAuth";
  * as locked blocks: preserved on save, never editable
  * here, so an older editor can never destroy a newer
  * layout by saving over it.
+ *
+ * Wave 62 (theme editor v2): sections reorder by
+ * DRAG-AND-DROP (drag a card by its title; the ↑/↓
+ * buttons stay as the keyboard path and every move is
+ * announced to assistive technology), each known section
+ * carries an optional STYLE (background/text colour,
+ * alignment, padding — validated server-side, rendered
+ * as a wrapper by the public components), four new types
+ * join the catalogue (announcement bar, testimonials,
+ * gallery, video banner), and the catalogue's presets
+ * include styled whole-layout bundles. The save is
+ * still the same whole-document PUT: a drop changes the
+ * draft's order, nothing reaches the storefront until
+ * Save.
  */
 
 // ---------------------------------------------------------------------------
@@ -92,6 +108,44 @@ function cfgFaq(section: LayoutSection): FaqDraft[] {
   });
 }
 
+interface TestimonialDraft {
+  quote: string;
+  author: string;
+  role: string;
+}
+
+function cfgTestimonials(section: LayoutSection): TestimonialDraft[] {
+  const value = section.config["items"];
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => {
+    const entry = (item ?? {}) as Record<string, unknown>;
+    return {
+      quote: typeof entry.quote === "string" ? entry.quote : "",
+      author: typeof entry.author === "string" ? entry.author : "",
+      role: typeof entry.role === "string" ? entry.role : "",
+    };
+  });
+}
+
+interface GalleryDraft {
+  image_url: string;
+  caption: string;
+  link_url: string;
+}
+
+function cfgGallery(section: LayoutSection): GalleryDraft[] {
+  const value = section.config["items"];
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => {
+    const entry = (item ?? {}) as Record<string, unknown>;
+    return {
+      image_url: typeof entry.image_url === "string" ? entry.image_url : "",
+      caption: typeof entry.caption === "string" ? entry.caption : "",
+      link_url: typeof entry.link_url === "string" ? entry.link_url : "",
+    };
+  });
+}
+
 /** A fresh section id for a type: the type's own slug, numbered until unique. */
 function freshSectionId(type: string, existing: LayoutSection[]): string {
   const base = type.replace(/_/g, "-");
@@ -112,6 +166,14 @@ function defaultConfig(type: string): Record<string, unknown> {
       return { mode: "taxonomy", limit: 12 };
     case "faq":
       return { items: [{ question: "", answer: "" }] };
+    case "announcement_bar":
+      return { text: "" };
+    case "testimonials":
+      return { items: [{ quote: "", author: "", role: "" }] };
+    case "gallery":
+      return { items: [{ image_url: "", caption: "", link_url: "" }] };
+    case "video_banner":
+      return { video_url: "" };
     default:
       return {};
   }
@@ -142,6 +204,13 @@ export default function SellerStorefrontPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [showStats, setShowStats] = useState(false);
+  // Drag-and-drop state (Wave 62): the index being
+  // dragged, the index currently hovered as the drop
+  // target, and the polite live-region announcement of
+  // the last completed move.
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [dropIndex, setDropIndex] = useState<number | null>(null);
+  const [moveAnnouncement, setMoveAnnouncement] = useState("");
 
   const loadAll = useCallback(async (authToken: string) => {
     const [dashboard, layout, catalogueData, statsData] = await Promise.all([
@@ -249,6 +318,52 @@ export default function SellerStorefrontPage() {
     });
   };
 
+  /**
+   * Move the section at `from` to position `to` — the
+   * drag-and-drop drop (Wave 62). The section keeps its
+   * id, config and style: only its place in the order
+   * changes, so its analytics history follows it (the
+   * API keys stats on the id, never the slot).
+   */
+  const moveSectionTo = (from: number, to: number) => {
+    setSections((current) => {
+      const list = Array.from(current ?? []);
+      if (from < 0 || from >= list.length) return list;
+      const target = Math.max(0, Math.min(to, list.length - 1));
+      if (target === from) return list;
+      const [moved] = list.splice(from, 1);
+      list.splice(target, 0, moved);
+      return list;
+    });
+  };
+
+  /** Announce a completed move to assistive technology. */
+  const announceMove = (id: string, position: number, total: number) => {
+    setMoveAnnouncement(
+      `সেকশন "${id}" এখন ${position} নম্বর অবস্থানে (${total}টির মধ্যে)। — Section "${id}" is now at position ${position} of ${total}.`
+    );
+  };
+
+  /**
+   * Replace a section's style (Wave 62), or clear it
+   * (null). The style rides the same whole-document
+   * save as everything else; the API validates it.
+   */
+  const patchStyle = (id: string, style: SectionStyle | null) => {
+    setSections((current) =>
+      (current ?? []).map((section) => {
+        if (section.id !== id) return section;
+        const next: LayoutSection = { ...section };
+        if (style === null) {
+          delete next.style;
+        } else {
+          next.style = style;
+        }
+        return next;
+      })
+    );
+  };
+
   const removeSection = (id: string) => {
     setSections((current) =>
       (current ?? []).filter((section) => section.id !== id)
@@ -275,6 +390,7 @@ export default function SellerStorefrontPage() {
         ...original,
         id: freshSectionId(original.type, list),
         config: { ...original.config },
+        style: original.style ? { ...original.style } : original.style,
       };
       list.splice(index + 1, 0, copy);
       return list;
@@ -372,6 +488,7 @@ export default function SellerStorefrontPage() {
         id: section.id,
         type: section.type,
         config: section.config,
+        style: section.style,
       };
       switch (section.type) {
         case "hero": {
@@ -501,6 +618,44 @@ export default function SellerStorefrontPage() {
         }
         case "image_banner": {
           if (cfgStr(section, "image_url") === "") continue;
+          break;
+        }
+        case "announcement_bar": {
+          if (cfgStr(section, "text") === "") continue;
+          break;
+        }
+        case "testimonials": {
+          const items = cfgTestimonials(section)
+            .filter((item) => item.quote.trim() !== "")
+            .map((item) => ({
+              quote: item.quote,
+              ...(item.author.trim() !== ""
+                ? { author: item.author }
+                : {}),
+              ...(item.role.trim() !== "" ? { role: item.role } : {}),
+            }));
+          if (items.length === 0) continue;
+          base.testimonials = items;
+          break;
+        }
+        case "gallery": {
+          const items = cfgGallery(section)
+            .filter((item) => item.image_url.trim() !== "")
+            .map((item) => ({
+              image_url: item.image_url,
+              ...(item.caption.trim() !== ""
+                ? { caption: item.caption }
+                : {}),
+              ...(item.link_url.trim() !== ""
+                ? { link_url: item.link_url }
+                : {}),
+            }));
+          if (items.length === 0) continue;
+          base.gallery_items = items;
+          break;
+        }
+        case "video_banner": {
+          if (cfgStr(section, "video_url") === "") continue;
           break;
         }
         default:
@@ -652,6 +807,14 @@ export default function SellerStorefrontPage() {
       <div className="layout-editor-columns">
         <section className="layout-editor-list">
           <h2>আপনার সেকশনগুলো — Your sections</h2>
+          <p className="layout-editor-sr" aria-live="polite">
+            {moveAnnouncement}
+          </p>
+          <p>
+            কার্ডের শিরোনাম ধরে টেনে ক্রম বদলান — কীবোর্ডে ↑/↓ বোতামও আছে।
+            (Drag a card by its title to reorder — the ↑/↓ buttons work
+            too.)
+          </p>
           {sections.length === 0 && (
             <p>
               কোনো সেকশন নেই — স্টোরফ্রন্ট ফাঁকা দেখাবে। উপরে থেকে যোগ করুন,
@@ -672,12 +835,43 @@ export default function SellerStorefrontPage() {
               collections={preview?.collections ?? []}
               railSources={catalogue.rail_sources}
               gridModes={catalogue.category_grid_modes}
+              styleAligns={catalogue.style_aligns}
+              stylePaddings={catalogue.style_paddings}
+              stylePresets={catalogue.style_presets}
+              dragging={dragIndex === index}
+              dropTarget={
+                dropIndex === index && dragIndex !== null && dragIndex !== index
+              }
               onPatch={patchSection}
               onConfig={patchConfig}
-              onMove={moveSection}
+              onStyle={patchStyle}
+              onMove={(at, direction) => {
+                moveSection(at, direction);
+                const moved = sections[at];
+                if (moved) {
+                  announceMove(moved.id, at + direction + 1, sections.length);
+                }
+              }}
               onRemove={removeSection}
               onRename={renameSection}
               onDuplicate={duplicateSection}
+              onDragStart={(at) => setDragIndex(at)}
+              onDragOverItem={(at) => setDropIndex(at)}
+              onDropItem={(at) => {
+                if (dragIndex !== null) {
+                  moveSectionTo(dragIndex, at);
+                  const moved = sections[dragIndex];
+                  if (moved && dragIndex !== at) {
+                    announceMove(moved.id, at + 1, sections.length);
+                  }
+                }
+                setDragIndex(null);
+                setDropIndex(null);
+              }}
+              onDragEnd={() => {
+                setDragIndex(null);
+                setDropIndex(null);
+              }}
             />
           ))}
         </section>
@@ -693,13 +887,37 @@ export default function SellerStorefrontPage() {
           <div
             className={`storefront storefront--${store.theme_key} layout-editor-preview-frame`}
           >
-            {previewSections.map((section) => (
-              <StorefrontSectionView
-                key={section.id}
-                section={section}
-                context={previewContext}
-              />
-            ))}
+            {/* The public page's crown partition (Wave 62):
+                heroes and announcement bars render above
+                the page content, the rest below — the
+                preview mirrors it so a bar's placement is
+                honest. Within each group, layout order. */}
+            {previewSections
+              .filter(
+                (section) =>
+                  section.type === "hero" ||
+                  section.type === "announcement_bar"
+              )
+              .map((section) => (
+                <StorefrontSectionView
+                  key={section.id}
+                  section={section}
+                  context={previewContext}
+                />
+              ))}
+            {previewSections
+              .filter(
+                (section) =>
+                  section.type !== "hero" &&
+                  section.type !== "announcement_bar"
+              )
+              .map((section) => (
+                <StorefrontSectionView
+                  key={section.id}
+                  section={section}
+                  context={previewContext}
+                />
+              ))}
             {previewSections.length === 0 && (
               <p>প্রিভিউতে দেখানোর মতো সেকশন নেই। (Nothing to preview.)</p>
             )}
@@ -723,12 +941,22 @@ function SectionEditorCard({
   collections,
   railSources,
   gridModes,
+  styleAligns,
+  stylePaddings,
+  stylePresets,
+  dragging,
+  dropTarget,
   onPatch,
   onConfig,
+  onStyle,
   onMove,
   onRemove,
   onRename,
   onDuplicate,
+  onDragStart,
+  onDragOverItem,
+  onDropItem,
+  onDragEnd,
 }: {
   section: LayoutSection;
   index: number;
@@ -738,18 +966,61 @@ function SectionEditorCard({
   collections: StoreCollection[];
   railSources: string[];
   gridModes: string[];
+  styleAligns: string[];
+  stylePaddings: string[];
+  stylePresets: LayoutStylePreset[];
+  dragging: boolean;
+  dropTarget: boolean;
   onPatch: (id: string, patch: Partial<LayoutSection>) => void;
   onConfig: (id: string, key: string, value: unknown) => void;
+  onStyle: (id: string, style: SectionStyle | null) => void;
   onMove: (index: number, direction: -1 | 1) => void;
   onRemove: (id: string) => void;
   onRename: (index: number, newId: string) => void;
   onDuplicate: (index: number) => void;
+  onDragStart: (index: number) => void;
+  onDragOverItem: (index: number) => void;
+  onDropItem: (index: number) => void;
+  onDragEnd: () => void;
 }) {
   const known = meta !== undefined;
+  const cardClass = [
+    "layout-editor-card",
+    dragging ? "layout-editor-card--dragging" : "",
+    dropTarget ? "layout-editor-card--drop-target" : "",
+  ]
+    .filter((part) => part !== "")
+    .join(" ");
   return (
-    <article className="layout-editor-card">
+    <article
+      className={cardClass}
+      onDragOver={(event) => {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        onDragOverItem(index);
+      }}
+      onDrop={(event) => {
+        event.preventDefault();
+        onDropItem(index);
+      }}
+    >
       <header className="layout-editor-card-head">
-        <strong>
+        {/* Only the title is the drag handle: the header
+            also holds the id input, the on/off checkbox
+            and buttons, and a draggable parent would eat
+            their mouse gestures (text selection in the id
+            field above all). */}
+        <strong
+          className="layout-editor-drag-handle"
+          draggable
+          title="টেনে ক্রম বদলান — Drag to reorder"
+          onDragStart={(event) => {
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData("text/plain", section.id);
+            onDragStart(index);
+          }}
+          onDragEnd={onDragEnd}
+        >
           {index + 1}. {meta ? `${meta.label_bn} — ${meta.label_en}` : section.type}
         </strong>
         <label className="layout-editor-card-id">
@@ -775,6 +1046,7 @@ function SectionEditorCard({
           type="button"
           onClick={() => onMove(index, -1)}
           disabled={index === 0}
+          aria-label={`"${section.id}" উপরে নিন — Move "${section.id}" up`}
         >
           ↑ উপরে
         </button>
@@ -782,6 +1054,7 @@ function SectionEditorCard({
           type="button"
           onClick={() => onMove(index, 1)}
           disabled={index === total - 1}
+          aria-label={`"${section.id}" নিচে নিন — Move "${section.id}" down`}
         >
           ↓ নিচে
         </button>
@@ -810,6 +1083,16 @@ function SectionEditorCard({
           railSources={railSources}
           gridModes={gridModes}
           onConfig={onConfig}
+        />
+      )}
+
+      {known && (
+        <SectionStyleForm
+          section={section}
+          aligns={styleAligns}
+          paddings={stylePaddings}
+          stylePresets={stylePresets}
+          onStyle={onStyle}
         />
       )}
 
@@ -845,6 +1128,143 @@ function SectionEditorCard({
         </label>
       </fieldset>
     </article>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// The per-section style form (Wave 62)
+// ---------------------------------------------------------------------------
+
+/** Alignment labels for the catalogue's align keys. */
+const STYLE_ALIGN_LABELS: Record<string, string> = {
+  left: "বাম — Left",
+  center: "মাঝ — Centre",
+  right: "ডান — Right",
+};
+
+/** Padding labels for the catalogue's padding keys. */
+const STYLE_PADDING_LABELS: Record<string, string> = {
+  none: "কিছু না — None",
+  small: "কম — Small",
+  medium: "মাঝারি — Medium",
+  large: "বেশি — Large",
+};
+
+/** The only colour shape the style accepts. */
+const STYLE_HEX = /^#[0-9A-Fa-f]{6}$/;
+
+function SectionStyleForm({
+  section,
+  aligns,
+  paddings,
+  stylePresets,
+  onStyle,
+}: {
+  section: LayoutSection;
+  aligns: string[];
+  paddings: string[];
+  stylePresets: LayoutStylePreset[];
+  onStyle: (id: string, style: SectionStyle | null) => void;
+}) {
+  const style: SectionStyle = section.style ?? {};
+  const hasStyle = Object.keys(style).length > 0;
+  const set = (patch: Partial<SectionStyle>) => {
+    const next: SectionStyle = { ...style, ...patch };
+    (Object.keys(next) as (keyof SectionStyle)[]).forEach((key) => {
+      if (!next[key]) delete next[key];
+    });
+    onStyle(section.id, Object.keys(next).length > 0 ? next : null);
+  };
+  const colourField = (
+    label: string,
+    key: "background_color" | "text_color"
+  ) => {
+    const apply = (value: string) => {
+      if (key === "background_color") {
+        set({ background_color: value });
+      } else {
+        set({ text_color: value });
+      }
+    };
+    return (
+      <label key={key}>
+        {label}{" "}
+        <input
+          type="color"
+          value={
+            style[key] && STYLE_HEX.test(style[key] as string)
+              ? (style[key] as string)
+              : "#ffffff"
+          }
+          onChange={(event) => apply(event.target.value)}
+        />{" "}
+        <input
+          type="text"
+          value={style[key] ?? ""}
+          placeholder="#RRGGBB"
+          maxLength={7}
+          onChange={(event) => apply(event.target.value)}
+        />
+      </label>
+    );
+  };
+  return (
+    <fieldset className="layout-editor-style">
+      <legend>সাজ — Style (optional)</legend>
+      <div className="layout-editor-fields">
+        {colourField("পেছনের রঙ — Background", "background_color")}
+        {colourField("লেখার রঙ — Text", "text_color")}
+        <label>
+          সারিবদ্ধ — Align{" "}
+          <select
+            value={style.align ?? ""}
+            onChange={(event) =>
+              set({ align: event.target.value || undefined })
+            }
+          >
+            <option value="">ডিফল্ট — Default</option>
+            {aligns.map((key) => (
+              <option key={key} value={key}>
+                {STYLE_ALIGN_LABELS[key] ?? key}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          ফাঁক — Padding{" "}
+          <select
+            value={style.padding ?? ""}
+            onChange={(event) =>
+              set({ padding: event.target.value || undefined })
+            }
+          >
+            <option value="">ডিফল্ট — Default</option>
+            {paddings.map((key) => (
+              <option key={key} value={key}>
+                {STYLE_PADDING_LABELS[key] ?? key}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <p className="layout-editor-style-presets">
+        স্টাইল প্রিসেট — Style presets:{" "}
+        {stylePresets.map((preset) => (
+          <button
+            key={preset.key}
+            type="button"
+            onClick={() => onStyle(section.id, { ...preset.style })}
+          >
+            {preset.label_bn} — {preset.label_en}
+          </button>
+        ))}{" "}
+        {hasStyle && (
+          <button type="button" onClick={() => onStyle(section.id, null)}>
+            সাজ মুছুন — Clear style
+          </button>
+        )}
+      </p>
+    </fieldset>
   );
 }
 
@@ -1112,6 +1532,159 @@ function SectionConfigForm({
         </div>
       );
     }
+    case "announcement_bar":
+      return (
+        <div className="layout-editor-fields">
+          {text("বার্তা — Text", "text", "যেমন: ঈদ অফার চলছে", 200)}
+          {text("লিংক — Link URL", "link_url", "/shop অথবা https://…")}
+          {text("লিংকের লেখা — Link label", "link_label", "কিনুন", 60)}
+        </div>
+      );
+    case "testimonials": {
+      const items = cfgTestimonials(section);
+      const setItems = (next: TestimonialDraft[]) =>
+        onConfig(id, "items", next);
+      return (
+        <div className="layout-editor-fields">
+          {text("শিরোনাম — Title", "title", "ক্রেতারা যা বলছেন", 80)}
+          {items.map((item, index) => (
+            <fieldset key={index} className="layout-editor-faq-pair">
+              <legend>মতামত {index + 1} — Quote {index + 1}</legend>
+              <label>
+                মতামত — Quote{" "}
+                <textarea
+                  value={item.quote}
+                  maxLength={500}
+                  rows={2}
+                  onChange={(event) => {
+                    const next = Array.from(items);
+                    next[index] = { ...item, quote: event.target.value };
+                    setItems(next);
+                  }}
+                />
+              </label>
+              <label>
+                নাম — Author{" "}
+                <input
+                  type="text"
+                  value={item.author}
+                  maxLength={80}
+                  onChange={(event) => {
+                    const next = Array.from(items);
+                    next[index] = { ...item, author: event.target.value };
+                    setItems(next);
+                  }}
+                />
+              </label>
+              <label>
+                পরিচয়/এলাকা — Role or place{" "}
+                <input
+                  type="text"
+                  value={item.role}
+                  maxLength={80}
+                  onChange={(event) => {
+                    const next = Array.from(items);
+                    next[index] = { ...item, role: event.target.value };
+                    setItems(next);
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => setItems(items.filter((_, i) => i !== index))}
+              >
+                এই মতামত মুছুন — Remove quote
+              </button>
+            </fieldset>
+          ))}
+          <button
+            type="button"
+            disabled={items.length >= 6}
+            onClick={() =>
+              setItems([...items, { quote: "", author: "", role: "" }])
+            }
+          >
+            আরেকটি মতামত যোগ করুন — Add a quote
+          </button>
+        </div>
+      );
+    }
+    case "gallery": {
+      const items = cfgGallery(section);
+      const setItems = (next: GalleryDraft[]) => onConfig(id, "items", next);
+      return (
+        <div className="layout-editor-fields">
+          {text("শিরোনাম — Title", "title", "দোকানের ঝলক", 80)}
+          {items.map((item, index) => (
+            <fieldset key={index} className="layout-editor-faq-pair">
+              <legend>ছবি {index + 1} — Image {index + 1}</legend>
+              <label>
+                ছবির লিংক — Image URL{" "}
+                <input
+                  type="text"
+                  value={item.image_url}
+                  onChange={(event) => {
+                    const next = Array.from(items);
+                    next[index] = { ...item, image_url: event.target.value };
+                    setItems(next);
+                  }}
+                />
+              </label>
+              <label>
+                ক্যাপশন — Caption{" "}
+                <input
+                  type="text"
+                  value={item.caption}
+                  maxLength={120}
+                  onChange={(event) => {
+                    const next = Array.from(items);
+                    next[index] = { ...item, caption: event.target.value };
+                    setItems(next);
+                  }}
+                />
+              </label>
+              <label>
+                লিংক — Link URL{" "}
+                <input
+                  type="text"
+                  value={item.link_url}
+                  placeholder="/shop অথবা https://…"
+                  onChange={(event) => {
+                    const next = Array.from(items);
+                    next[index] = { ...item, link_url: event.target.value };
+                    setItems(next);
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => setItems(items.filter((_, i) => i !== index))}
+              >
+                এই ছবি মুছুন — Remove image
+              </button>
+            </fieldset>
+          ))}
+          <button
+            type="button"
+            disabled={items.length >= 8}
+            onClick={() =>
+              setItems([...items, { image_url: "", caption: "", link_url: "" }])
+            }
+          >
+            আরেকটি ছবি যোগ করুন — Add an image
+          </button>
+        </div>
+      );
+    }
+    case "video_banner":
+      return (
+        <div className="layout-editor-fields">
+          {text("ভিডিওর লিংক — Video URL", "video_url", "https://… অথবা /media/…")}
+          {text("পোস্টার ছবি — Poster URL", "poster_url")}
+          {text("শিরোনাম — Title", "title", "", 80)}
+          {text("ক্যাপশন — Caption", "caption", "", 120)}
+        </div>
+      );
     default:
       return null;
   }

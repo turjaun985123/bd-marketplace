@@ -1538,6 +1538,20 @@ async fn cover_url_values(pool: &PgPool) -> Result<Vec<Option<String>>, ApiError
 /// too: the reference is live data that can be
 /// re-enabled, and deleting its object would break it
 /// then.
+///
+/// Wave 62 adds two more carriers, scanned in the same
+/// pass so this census and the reaper can never
+/// disagree: a video banner's `config -> poster_url`
+/// (a scalar, like image_url), and a gallery's
+/// `config -> items[] -> image_url` (one level deeper —
+/// the items array is unrolled with the same type
+/// guard as the sections array; FAQ items ride the
+/// same key but carry no image_url, so they contribute
+/// nothing). A video banner's `video_url` is NOT
+/// scanned: it names a video file, and the key parser
+/// only recognises image spellings (-orig / -{width}
+/// .webp) — there is no video upload path into this
+/// store for it to protect.
 async fn layout_image_url_values(pool: &PgPool) -> Result<Vec<String>, ApiError> {
     sqlx::query_scalar(
         "SELECT s.section -> 'config' ->> 'image_url' \
@@ -1546,7 +1560,27 @@ async fn layout_image_url_values(pool: &PgPool) -> Result<Vec<String>, ApiError>
              CASE WHEN jsonb_typeof(layout -> 'sections') = 'array' \
                   THEN layout -> 'sections' ELSE '[]'::jsonb END \
          ) AS s (section) \
-         WHERE s.section -> 'config' ->> 'image_url' IS NOT NULL",
+         WHERE s.section -> 'config' ->> 'image_url' IS NOT NULL \
+         UNION ALL \
+         SELECT s.section -> 'config' ->> 'poster_url' \
+         FROM store_layouts, \
+         LATERAL jsonb_array_elements( \
+             CASE WHEN jsonb_typeof(layout -> 'sections') = 'array' \
+                  THEN layout -> 'sections' ELSE '[]'::jsonb END \
+         ) AS s (section) \
+         WHERE s.section -> 'config' ->> 'poster_url' IS NOT NULL \
+         UNION ALL \
+         SELECT item ->> 'image_url' \
+         FROM store_layouts, \
+         LATERAL jsonb_array_elements( \
+             CASE WHEN jsonb_typeof(layout -> 'sections') = 'array' \
+                  THEN layout -> 'sections' ELSE '[]'::jsonb END \
+         ) AS s (section), \
+         LATERAL jsonb_array_elements( \
+             CASE WHEN jsonb_typeof(s.section -> 'config' -> 'items') = 'array' \
+                  THEN s.section -> 'config' -> 'items' ELSE '[]'::jsonb END \
+         ) AS g (item) \
+         WHERE item ->> 'image_url' IS NOT NULL",
     )
     .fetch_all(pool)
     .await
